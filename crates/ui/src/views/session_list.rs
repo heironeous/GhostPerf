@@ -8,6 +8,7 @@ use crate::app::Action;
 use crate::data::{Db, SessionRow};
 use crate::format::{format_celsius, format_datetime, format_duration};
 use crate::live;
+use crate::views::confirm_delete::{self, Choice};
 
 /// How often the list checks whether the agent has written to the
 /// database. egui only repaints on input, so without a scheduled repaint the
@@ -122,12 +123,9 @@ impl SessionsView {
             .column(Column::auto().at_least(130.0)) // peak mem: "22848 MB (35%)"
             .column(Column::auto().at_least(150.0)) // peak temp: "GPU 72 °C, Board 28 °C"
             .column(Column::auto().at_least(60.0)) // events
-            // Actions. Wide enough up front for the widest state (Open,
-            // Rename, Confirm delete, Cancel ≈ 295 pt): sized only for the
-            // normal three buttons, this auto column grew when a row entered
-            // delete-confirm, squeezing the Label column and reflowing the
-            // whole table under the cursor mid-delete.
-            .column(Column::auto().at_least(300.0))
+            // Actions: always Open, Rename, Delete. Deleting asks in a
+            // dialog (`confirm_delete`), so this column never changes width.
+            .column(Column::auto())
             .header(20.0, |mut header| {
                 for label in [
                     "Started",
@@ -235,18 +233,7 @@ impl SessionsView {
                                     self.renaming =
                                         Some((id, row.session.label.clone().unwrap_or_default()));
                                 }
-                                if self.delete_confirm == Some(id) {
-                                    if ui.button("Confirm delete").clicked() {
-                                        if let Err(e) = db.delete(id) {
-                                            log::error!("delete failed: {e:#}");
-                                        }
-                                        self.delete_confirm = None;
-                                        dirty = true;
-                                    }
-                                    if ui.button("Cancel").clicked() {
-                                        self.delete_confirm = None;
-                                    }
-                                } else if ui.button("Delete").clicked() {
+                                if ui.button("Delete").clicked() {
                                     self.delete_confirm = Some(id);
                                 }
                             });
@@ -254,6 +241,25 @@ impl SessionsView {
                     });
                 }
             });
+
+        if let Some(id) = self.delete_confirm {
+            match self.rows.iter().find(|r| r.session.id == id) {
+                // Gone already (deleted from the detail view, or by
+                // retention): nothing to ask about.
+                None => self.delete_confirm = None,
+                Some(row) => match confirm_delete::show(ui.ctx(), &row.session) {
+                    Some(Choice::Delete) => {
+                        if let Err(e) = db.delete(id) {
+                            log::error!("delete failed: {e:#}");
+                        }
+                        self.delete_confirm = None;
+                        dirty = true;
+                    }
+                    Some(Choice::Cancel) => self.delete_confirm = None,
+                    None => {}
+                },
+            }
+        }
 
         if dirty {
             self.refresh(db);

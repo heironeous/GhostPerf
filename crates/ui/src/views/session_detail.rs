@@ -14,6 +14,7 @@ use crate::format::{
 };
 use crate::live;
 use crate::process_agg::{aggregate_processes, ProcessAgg};
+use crate::views::confirm_delete::{self, Choice};
 
 /// How often a live view reads the database when no `tail` has come in
 /// (the agent isn't answering, or answers without new data). Cheap: two
@@ -607,22 +608,24 @@ impl DetailView {
                 }
             }
             ui.separator();
-            if self.delete_confirm {
-                if ui.button("Confirm delete").clicked() {
+            if ui.button("Delete session").clicked() {
+                self.delete_confirm = true;
+            }
+        });
+        if self.delete_confirm {
+            match confirm_delete::show(ui.ctx(), &self.session) {
+                Some(Choice::Delete) => {
+                    self.delete_confirm = false;
                     if let Err(e) = db.delete(self.session.id) {
                         self.status = Some(format!("delete failed: {e:#}"));
-                        self.delete_confirm = false;
                     } else {
                         action = Some(Action::BackToSessions);
                     }
                 }
-                if ui.button("Cancel").clicked() {
-                    self.delete_confirm = false;
-                }
-            } else if ui.button("Delete session").clicked() {
-                self.delete_confirm = true;
+                Some(Choice::Cancel) => self.delete_confirm = false,
+                None => {}
             }
-        });
+        }
 
         if let Some(status) = &self.status {
             ui.colored_label(egui::Color32::YELLOW, status);
