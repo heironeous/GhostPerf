@@ -24,6 +24,28 @@ pub fn now_millis() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
+/// How much a live view's charts show while following: the trailing window,
+/// in seconds.
+pub const FOLLOW_WINDOW_SECS: f64 = 300.0;
+
+/// The x range (seconds since the session started) for following, given
+/// the newest sample's x: the last `window` seconds, ending at the newest
+/// sample. A session shorter than that is shown whole, so it fills the
+/// chart instead of being squeezed into its left edge.
+pub fn follow_range(latest_x: f64, window: f64) -> (f64, f64) {
+    let lo = (latest_x - window).max(0.0);
+    // Never an empty range: egui_plot would ignore it.
+    (lo, latest_x.max(lo + 1.0))
+}
+
+/// Whether a chart's x range after it was drawn (`got`) differs from what
+/// following set (`set`): egui_plot applies the user's pan or zoom on top
+/// of the range it was given, so a difference means the user moved it.
+pub fn bounds_moved(set: (f64, f64), got: (f64, f64)) -> bool {
+    let eps = (set.1 - set.0).abs() * 1e-6 + 1e-9;
+    (got.0 - set.0).abs() > eps || (got.1 - set.1).abs() > eps
+}
+
 /// New samples from both sources, newer than `last_ts` (the newest the view
 /// already has, `None` if it has none), oldest first, each timestamp once.
 pub fn merge_new_samples(
@@ -130,6 +152,23 @@ mod tests {
         // Next round: 13 arrives through `tail`.
         let merged = merge_new_samples(Some(12), Vec::new(), vec![sample(13)]);
         assert_eq!(ts(&merged), [13]);
+    }
+
+    #[test]
+    fn following_shows_the_trailing_window_or_the_whole_short_session() {
+        assert_eq!(follow_range(1000.0, 300.0), (700.0, 1000.0));
+        assert_eq!(follow_range(120.0, 300.0), (0.0, 120.0));
+        // Just started: one sample at x = 0.4.
+        assert_eq!(follow_range(0.4, 300.0), (0.0, 1.0));
+    }
+
+    #[test]
+    fn only_a_real_change_in_range_counts_as_the_user_moving_it() {
+        let set = (700.0, 1000.0);
+        assert!(!bounds_moved(set, set));
+        assert!(!bounds_moved(set, (700.0 + 1e-7, 1000.0)), "float noise");
+        assert!(bounds_moved(set, (650.0, 950.0)), "panned");
+        assert!(bounds_moved(set, (800.0, 900.0)), "zoomed");
     }
 
     #[test]
