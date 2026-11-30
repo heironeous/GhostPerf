@@ -16,6 +16,10 @@ use crate::temps::TempSeries;
 pub struct ChartData {
     started_at: i64,
     pub cpu: Vec<PlotPoint>,
+    /// One series per logical processor, in the agent's order (`CPU 0`,
+    /// `CPU 1`, … as Task Manager numbers them). A processor missing from a
+    /// sample just has no point there.
+    pub cores: Vec<Vec<PlotPoint>>,
     /// Percent of total; samples without memory figures are skipped, and
     /// `mem_mb` (used, total) is pushed with each point, so a point's index
     /// is also its hover text's.
@@ -38,6 +42,7 @@ impl ChartData {
         let mut data = Self {
             started_at,
             cpu: Vec::new(),
+            cores: Vec::new(),
             mem: Vec::new(),
             mem_mb: Vec::new(),
             disk_read: Vec::new(),
@@ -65,6 +70,12 @@ impl ChartData {
             let x = self.x_of(m.ts);
             let p = |y: f64| PlotPoint::new(x, y);
             self.cpu.push(p(m.cpu_pct as f64));
+            for (i, &pct) in m.cpu_per_core_pct.iter().enumerate() {
+                if i == self.cores.len() {
+                    self.cores.push(Vec::new());
+                }
+                self.cores[i].push(p(pct as f64));
+            }
             // Percent of total: the same definition as the agent's
             // `mem_spike` threshold, so its markers sit where this curve
             // crosses it.
@@ -159,6 +170,24 @@ mod tests {
         );
         assert_eq!(whole.mem[0].y, 25.0);
         assert_eq!((whole.perf.len(), whole.perf_freq_mhz.len()), (1, 1));
+        assert!(whole.cores.is_empty(), "no per-core figures recorded");
+    }
+
+    #[test]
+    fn one_series_per_core() {
+        let mut samples: Vec<MetricSample> = (1..=3).map(|i| sample(i * 1000)).collect();
+        samples[0].cpu_per_core_pct = vec![10.0, 20.0];
+        samples[1].cpu_per_core_pct = vec![11.0, 21.0];
+        samples[2].cpu_per_core_pct = vec![12.0, 22.0];
+        let mut data = ChartData::new(0, &samples[..1]);
+        data.append(&samples[1..]);
+        let ys: Vec<Vec<f64>> = data
+            .cores
+            .iter()
+            .map(|core| core.iter().map(|p| p.y).collect())
+            .collect();
+        assert_eq!(ys, vec![vec![10.0, 11.0, 12.0], vec![20.0, 21.0, 22.0]]);
+        assert_eq!(data.cores[1][2], PlotPoint::new(3.0, 22.0));
     }
 
     #[test]

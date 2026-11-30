@@ -83,6 +83,59 @@ const TEMP_HINT: &str = "Every temperature sensor Windows exposes without admin 
 
 const PERF_SERIES: &str = "Performance";
 
+const CPU_HINT: &str = "Whole-machine CPU use. Tick \"Per core\" in the legend to add a \
+    line for each logical processor; hover one to see which (CPU 0, CPU 1, … as Task \
+    Manager numbers them).";
+
+/// The legend entry, and the name of every line, of the CPU chart's
+/// per-processor series. One name, so the legend has a single entry that
+/// shows or hides them all, however many processors there are: a legend
+/// entry each would overflow the chart on a many-core machine. The hover
+/// text tells them apart instead (`cpu_hover_label`).
+const PER_CORE_SERIES: &str = "Per core";
+
+/// Muted and thin, so the total stays the line that stands out.
+const PER_CORE_COLOR: egui::Color32 = egui::Color32::from_rgb(110, 135, 170);
+
+/// The CPU chart's hover. Every per-processor line has the same name, so
+/// which processor it is comes from finding the point under the cursor in
+/// `cores`: `CPU 3: 45%`, or `CPU 3, CPU 7: 45%` when lines meet there.
+fn cpu_hover_label(
+    pos: &HoverPosition<'_>,
+    cores: &[Vec<PlotPoint>],
+    event_kinds: &[String],
+) -> Option<String> {
+    if let HoverPosition::NearDataPoint {
+        plot_name,
+        position,
+        ..
+    } = pos
+    {
+        if *plot_name == PER_CORE_SERIES {
+            let names: Vec<String> = cores
+                .iter()
+                .enumerate()
+                .filter(|(_, points)| {
+                    let i = points.partition_point(|p| p.x < position.x);
+                    points
+                        .get(i)
+                        .is_some_and(|p| p.x == position.x && p.y == position.y)
+                })
+                .map(|(i, _)| format!("CPU {i}"))
+                .collect();
+            if !names.is_empty() {
+                return Some(format!(
+                    "{}: {}\n{:.1} s",
+                    names.join(", "),
+                    format_pct(position.y),
+                    position.x
+                ));
+            }
+        }
+    }
+    hover_label(pos, format_pct, event_kinds)
+}
+
 /// Lays out one plot with its title in a column to its left, vertically
 /// centered, with `hint` on hover. The title used to be only the legend's
 /// series name, inside the plot's corner, which is easy to miss when
@@ -343,6 +396,10 @@ pub struct DetailView {
     /// session that was being followed ends, so it then looks like any other
     /// finished session rather than stuck on its last five minutes.
     reset_bounds: bool,
+    /// Whether the CPU chart draws every logical processor, toggled from its
+    /// legend's "Per core" entry. Off when a session opens: a line per
+    /// processor buries the total on a many-core machine.
+    show_cores: bool,
 }
 
 impl DetailView {
@@ -384,6 +441,7 @@ impl DetailView {
             follow: true,
             restore_x: None,
             reset_bounds: false,
+            show_cores: false,
         })
     }
 
@@ -696,12 +754,69 @@ impl DetailView {
                 .label_formatter(move |pos| hover_label(pos, fmt, &event_kinds))
         };
 
-        titled(ui, "CPU", "Whole-machine CPU use", PLOT_HEIGHT, |ui| {
-            watch(chart("cpu", format_pct).show(ui, |plot_ui| {
-                plot_ui.line(Line::new("CPU", visible(&data.cpu, from_x)));
-                add_events(plot_ui);
-            }));
+        // The "Per core" legend entry's state is kept here (`show_cores`),
+        // not left to egui_plot: its memory of hidden entries starts empty
+        // (everything shown) and is wiped by `reset`, which ends a followed
+        // session. So the legend is handed the hidden set every frame, the
+        // rest of it taken from egui_plot's memory so the user's other
+        // choices stay, and a click on the entry is read back afterwards.
+        let cpu_plot_id = egui::Id::unique(("ghostperf-cpu", session_id));
+        let per_core_id = egui_plot::ItemId::new(PER_CORE_SERIES);
+        let mut hidden = egui_plot::PlotMemory::load(ui.ctx(), cpu_plot_id)
+            .map(|m| m.hidden_items)
+            .unwrap_or_default();
+        if self.show_cores {
+            hidden.remove(&per_core_id);
+        } else {
+            hidden.insert(per_core_id);
+        }
+        let show_cores = self.show_cores;
+        let cpu_kinds = event_kinds.clone();
+        titled(ui, "CPU", CPU_HINT, PLOT_HEIGHT, |ui| {
+            watch(
+                chart("cpu", format_pct)
+                    .id(cpu_plot_id)
+                    .legend(Legend::default().hidden_items(hidden))
+                    .label_formatter(move |pos| cpu_hover_label(pos, &data.cores, &cpu_kinds))
+                    .show(ui, |plot_ui| {
+                        // Before the total, so it's drawn on top of them.
+                        if show_cores {
+                            for core in &data.cores {
+                                plot_ui.line(
+                                    Line::new(PER_CORE_SERIES, visible(core, from_x))
+                                        .color(PER_CORE_COLOR)
+                                        .width(1.0),
+                                );
+                            }
+                        } else if !data.cores.is_empty() {
+                            // Only the legend entry to tick, nothing drawn.
+                            // Handing egui_plot the real lines to hide would
+                            // draw them for a frame whenever its memory of
+                            // hidden entries is empty: when the chart first
+                            // shows, and on `reset`. A line with no points
+                            // gets no legend entry, so this is one point of
+                            // the total's own line (no change to the axes),
+                            // drawn zero wide.
+                            let cpu = visible(&data.cpu, from_x);
+                            plot_ui.line(
+                                Line::new(PER_CORE_SERIES, &cpu[..cpu.len().min(1)])
+                                    .color(PER_CORE_COLOR)
+                                    .width(0.0)
+                                    .allow_hover(false),
+                            );
+                        }
+                        plot_ui.line(Line::new("CPU", visible(&data.cpu, from_x)));
+                        add_events(plot_ui);
+                    }),
+            );
         });
+        // Without per-core figures there was no entry to click, and its
+        // absence from the hidden set mustn't read as "ticked".
+        if !data.cores.is_empty() {
+            if let Some(memory) = egui_plot::PlotMemory::load(ui.ctx(), cpu_plot_id) {
+                self.show_cores = !memory.hidden_items.contains(&per_core_id);
+            }
+        }
         if data.perf.is_empty() {
             unavailable(
                 ui,
@@ -1081,6 +1196,51 @@ mod tests {
             mem_hover_label(&pos, &mem_mb, &kinds).as_deref(),
             Some("mem_spike\n3.0 s")
         );
+    }
+
+    #[test]
+    fn per_core_hover_names_the_processor() {
+        let core = |ys: &[f64]| -> Vec<PlotPoint> {
+            ys.iter()
+                .enumerate()
+                .map(|(i, &y)| PlotPoint::new(i as f64, y))
+                .collect()
+        };
+        let cores = vec![core(&[5.0, 40.0]), core(&[6.0, 75.5]), core(&[7.0, 40.0])];
+        let at = |x: f64, y: f64| HoverPosition::NearDataPoint {
+            plot_name: PER_CORE_SERIES,
+            position: PlotPoint::new(x, y),
+            index: 0,
+        };
+        assert_eq!(
+            cpu_hover_label(&at(1.0, 75.5), &cores, &[]).as_deref(),
+            Some("CPU 1: 76%\n1.0 s")
+        );
+        assert_eq!(
+            cpu_hover_label(&at(1.0, 40.0), &cores, &[]).as_deref(),
+            Some("CPU 0, CPU 2: 40%\n1.0 s"),
+            "lines meeting at the point"
+        );
+        // The total is labelled as before.
+        let total = HoverPosition::NearDataPoint {
+            plot_name: "CPU",
+            position: PlotPoint::new(1.0, 52.0),
+            index: 1,
+        };
+        assert_eq!(
+            cpu_hover_label(&total, &cores, &[]).as_deref(),
+            Some("CPU: 52%\n1.0 s")
+        );
+    }
+
+    /// The legend's hidden set is keyed by item id, and the CPU chart hides
+    /// the per-core lines by putting `ItemId::new(PER_CORE_SERIES)` in it:
+    /// that only works while a line's id is its name's.
+    #[test]
+    fn a_line_is_identified_by_its_name() {
+        use egui_plot::PlotItem;
+        let line = Line::new(PER_CORE_SERIES, &[] as &[PlotPoint]);
+        assert_eq!(PlotItem::id(&line), egui_plot::ItemId::new(PER_CORE_SERIES));
     }
 
     #[test]
