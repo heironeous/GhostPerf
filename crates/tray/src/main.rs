@@ -18,7 +18,7 @@ use sysinfo::System;
 use tao::event::Event;
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-use tray_icon::TrayIconBuilder;
+use tray_icon::{MouseButton, TrayIconBuilder, TrayIconEvent};
 
 /// How often to re-check the agent's recording state and whether it's
 /// still alive, independent of menu clicks — catches state changes made by
@@ -37,6 +37,20 @@ const POLL_INTERVAL: Duration = Duration::from_secs(1);
 enum TickEvent {
     Poll,
     Menu(MenuEvent),
+    /// The icon was double-clicked with the left button: same as "Open UI".
+    OpenUi,
+}
+
+/// A left double-click on the icon, which opens the UI. Windows only:
+/// `tray-icon` doesn't report double-clicks on Linux.
+fn is_open_ui_click(event: &TrayIconEvent) -> bool {
+    matches!(
+        event,
+        TrayIconEvent::DoubleClick {
+            button: MouseButton::Left,
+            ..
+        }
+    )
 }
 
 /// Menu-click commands are fire-and-forget (the next poll reflects the
@@ -114,6 +128,15 @@ fn run() -> anyhow::Result<()> {
         let _ = menu_proxy.send_event(TickEvent::Menu(event));
     }));
 
+    // Filtered here, not in the loop: the icon also reports every mouse
+    // move and enter/leave over it, and none of those need to wake the loop.
+    let icon_proxy = event_loop.create_proxy();
+    TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
+        if is_open_ui_click(&event) {
+            let _ = icon_proxy.send_event(TickEvent::OpenUi);
+        }
+    }));
+
     let poll_proxy = event_loop.create_proxy();
     std::thread::spawn(move || loop {
         std::thread::sleep(POLL_INTERVAL);
@@ -157,6 +180,11 @@ fn run() -> anyhow::Result<()> {
 
     let tray = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
+        // Right-click only, as is usual on Windows. With the menu on left
+        // click too (tray-icon's default), the first click of a double-click
+        // opens it, and the menu, being modal, takes the second click, so
+        // the double-click never reaches the icon.
+        .with_menu_on_left_click(false)
         .with_tooltip("GhostPerf")
         .with_icon(icons::idle_icon())
         .build()?;
@@ -176,6 +204,12 @@ fn run() -> anyhow::Result<()> {
 
         let menu_event = match event {
             Event::UserEvent(TickEvent::Menu(event)) => Some(event),
+            Event::UserEvent(TickEvent::OpenUi) => {
+                if let Err(e) = open_ui::open_ui(&mut sys, recording) {
+                    log::error!("failed to open UI: {e:#}");
+                }
+                None
+            }
             Event::UserEvent(TickEvent::Poll) => {
                 let status = agent_port().and_then(ipc_client::is_recording);
                 // A `status` reply proves the agent is alive, so the process
@@ -291,4 +325,35 @@ fn run() -> anyhow::Result<()> {
             sync_autostart_check(&autostart_item);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tray_icon::{MouseButtonState, Rect, TrayIconId};
+
+    fn double_click(button: MouseButton) -> TrayIconEvent {
+        let rect = Rect::default();
+        TrayIconEvent::DoubleClick {
+            id: TrayIconId::new("t"),
+            position: rect.position,
+            rect,
+            button,
+        }
+    }
+
+    #[test]
+    fn only_a_left_double_click_opens_the_ui() {
+        assert!(is_open_ui_click(&double_click(MouseButton::Left)));
+        assert!(!is_open_ui_click(&double_click(MouseButton::Right)));
+        assert!(!is_open_ui_click(&double_click(MouseButton::Middle)));
+        let rect = Rect::default();
+        assert!(!is_open_ui_click(&TrayIconEvent::Click {
+            id: TrayIconId::new("t"),
+            position: rect.position,
+            rect,
+            button: MouseButton::Left,
+            button_state: MouseButtonState::Up,
+        }));
+    }
 }

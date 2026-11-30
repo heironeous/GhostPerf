@@ -112,6 +112,11 @@ Tested on the dev machine, 2026-11-30: all workspace tests pass; new tests cover
 
 Tested on the dev machine, 2026-11-30: all workspace tests pass (new: the dialog's description of the session). A throwaway build that opened the dialog by itself, captured: centred with everything visible at the default size and with the window shrunk to 800×500. Not verified: clicking Delete, Cancel or outside the dialog, and Escape (no mouse or keyboard input; see `AGENTS.md`, "Smoke-testing the UI on Windows"). Still open: at 800 pt wide the list's own Open/Rename/Delete buttons are past the right edge too, for the same reason.
 
+### Double-click the tray icon to open the UI (added 2026-11-30)
+- [x] **Double-clicking the icon does what "Open UI" does** — starts the viewer (on the live session while recording) or brings it forward (`crates/tray/src/main.rs`, `is_open_ui_click`, `TickEvent::OpenUi`). Only a left double-click counts. The menu now opens on right-click only, the usual Windows arrangement: with tray-icon's default (menu on left click too), the first click of a double-click opened the menu, which is modal and took the second click. A single left click does nothing now. The first-run balloon says right-click for the menu and double-click for the viewer (`crates/tray/src/welcome/mod.rs`). Windows only: tray-icon doesn't report double-clicks on Linux.
+
+Tested on the dev machine, 2026-11-30: `cargo test -p tray` passes (new: `only_a_left_double_click_opens_the_ui`), clippy clean. Not verified: an actual double-click and right-click on the icon (no mouse input; see `AGENTS.md`, "Smoke-testing the UI on Windows").
+
 ### Phase 9 — Full settings coverage
 The Settings screen (`crates/ui/src/views/settings.rs`, Phase 4) only covers the `AgentConfig` fields someone thought to add a row for at the time, and two user-facing toggles — autostart and the overlay's "Move Overlay"/opacity — live only in the tray menu or a hand-edited `overlay.toml`, with no UI path to them at all. This phase closes both gaps: every `AgentConfig` field that's actually meaningful to change becomes editable, and the two overlay/tray-only controls get a route into the UI too.
 

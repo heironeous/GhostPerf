@@ -15,7 +15,7 @@ Four binaries, one shared storage format, talking over a local loopback TCP cont
 | Crate | Binary | What it is |
 |---|---|---|
 | `crates/agent` | `ghostperf-agent` | Background collector: samples metrics, detects stalls/spikes, writes to SQLite. Runs the control server. |
-| `crates/tray` | `ghostperf-tray` | System tray icon: start/stop recording, shows idle/recording state, launches the agent if it isn't running and relaunches it if it crashes, autostart toggle, "Open UI" (on the live session while recording), "Show Overlay"/"Move Overlay". |
+| `crates/tray` | `ghostperf-tray` | System tray icon: start/stop recording, shows idle/recording state, launches the agent if it isn't running and relaunches it if it crashes, autostart toggle, "Open UI" or a double-click on the icon (on the live session while recording), "Show Overlay"/"Move Overlay". |
 | `crates/ui` | `ghostperf-ui` | Session viewer: list recorded sessions, chart CPU/mem/disk/net with event markers (live, while a session records), drill into per-process stats, rename/delete/export, start/stop recording, and a settings screen — see "Using the UI" below. |
 | `crates/overlay` | `ghostperf-overlay` | Click-through, always-on-top in-game readout of live CPU/RAM/GPU — see "Using the overlay" below. |
 | `crates/storage` | (lib) | SQLite schema + queries, shared by `agent` and `ui`. |
@@ -78,7 +78,7 @@ Git tags are the record of released versions. CI writes the new version into its
 ## Running
 
 1. Start `ghostperf-tray` (the agent doesn't need to be started separately — the tray launches it if it isn't already running, and relaunches it if it crashes).
-2. Use the tray menu (or the UI's top bar) to start/stop a recording session.
+2. Use the tray menu (right-click the icon) or the UI's top bar to start/stop a recording session. Double-click the icon to open the UI, same as "Open UI" in the menu.
 3. **Quit** in the tray menu also shuts the agent down: any recording in progress is stopped and saved, then both processes exit.
 
 Neither binary opens a window or console on Windows (the tray is just the tray icon). So that a first start isn't silent, the tray shows a one-time "GhostPerf is running" notification from its icon (once per data folder; delete `tray-welcome-shown` there to see it again). It waits for the next start if Windows notifications are turned off. Their output goes to `%APPDATA%\GhostPerf\logs\agent.log` and `tray.log`: startup, the control port, session start/stop, relaunches, and any errors or panics. Each file is rotated to `.log.1` once it passes 5 MiB. Check these logs first when something doesn't behave.

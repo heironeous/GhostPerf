@@ -32,9 +32,9 @@ const MARKER_FILE: &str = "tray-welcome-shown";
 const TITLE: &str = "GhostPerf is running";
 /// Fits Win32's `szInfo` (256 UTF-16 units including the terminator).
 /// Windows 11 hides new tray icons in the overflow, hence the second sentence.
-const TEXT: &str = "GhostPerf lives in the notification area. Click its icon to start \
-                    recording or open the session viewer. Don't see it? Click the ^ \
-                    arrow next to the clock.";
+const TEXT: &str = "GhostPerf lives in the notification area. Right-click its icon to \
+                    start recording, or double-click it to open the session viewer. \
+                    Don't see it? Click the ^ arrow next to the clock.";
 
 pub fn show_on_first_run(tray: &TrayIcon) {
     let marker = agent_config::data_dir().join(MARKER_FILE);
