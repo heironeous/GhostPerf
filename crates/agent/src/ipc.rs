@@ -18,7 +18,8 @@ pub fn bind() -> std::io::Result<TcpListener> {
 
 /// Loopback-only control server. Accepts one newline-terminated command per
 /// connection (`start [label]`, `stop`, `status`, `reload`, `live`,
-/// `shutdown`) and replies with a single line before closing. Binding to
+/// `tail [since_ts]`, `shutdown`) and replies with a single line before
+/// closing. Binding to
 /// 127.0.0.1 keeps it off the network entirely — this is a same-machine
 /// control channel, not a remote API.
 pub fn serve(listener: TcpListener, core_tx: Sender<CoreMsg>, telemetry: Arc<Telemetry>) {
@@ -156,6 +157,33 @@ fn dispatch(line: &str, core_tx: &Sender<CoreMsg>, telemetry: &Telemetry) -> Str
             }
             None => "OK no_data_yet".to_string(),
         },
+        // Phase 7's live session view: the recording session's samples and
+        // events still in the agent's write buffer, as `OK <json>` on one
+        // line (`storage::PendingData`; JSON never contains a raw newline).
+        // The client merges it with what it reads from the database, which
+        // is up to a whole flush (10 s by default) behind. `since_ts` is the
+        // newest sample the client already has, so a poll every second
+        // carries one or two samples rather than the whole buffer.
+        "tail" => {
+            let since_ts = match arg.as_deref().map(str::trim) {
+                None | Some("") => i64::MIN,
+                Some(s) => match s.parse() {
+                    Ok(ts) => ts,
+                    Err(_) => return format!("ERR tail: '{s}' is not a timestamp"),
+                },
+            };
+            let (reply, rx) = channel();
+            if core_tx.send(CoreMsg::Tail { since_ts, reply }).is_err() {
+                return "ERR agent core unavailable".to_string();
+            }
+            match rx.recv() {
+                Ok(pending) => match serde_json::to_string(&pending) {
+                    Ok(json) => format!("OK {json}"),
+                    Err(e) => format!("ERR tail: {e}"),
+                },
+                Err(_) => "ERR no reply from agent core".to_string(),
+            }
+        }
         "shutdown" => {
             let _ = core_tx.send(CoreMsg::Shutdown);
             "OK shutting_down".to_string()
@@ -230,6 +258,55 @@ mod tests {
         assert!(
             reply.contains(" cpu_temp_c=- gpu_temp_c=71.5 board_temp_c=27.9 age_ms="),
             "{reply}"
+        );
+    }
+
+    /// A stand-in core thread that answers one `Tail` with the given data
+    /// and records the `since_ts` it was asked for.
+    fn answer_one_tail(
+        pending: storage::PendingData,
+    ) -> (Sender<CoreMsg>, std::sync::mpsc::Receiver<i64>) {
+        let (core_tx, core_rx) = channel();
+        let (since_tx, since_rx) = channel();
+        std::thread::spawn(move || {
+            if let Ok(CoreMsg::Tail { since_ts, reply }) = core_rx.recv() {
+                let _ = since_tx.send(since_ts);
+                let _ = reply.send(pending);
+            }
+        });
+        (core_tx, since_rx)
+    }
+
+    #[test]
+    fn tail_replies_with_the_pending_data_as_one_json_line() {
+        let pending = storage::PendingData {
+            session_id: Some(3),
+            samples: vec![sample(1000, 12.0)],
+            events: Vec::new(),
+        };
+        let (core_tx, since_rx) = answer_one_tail(pending.clone());
+        let reply = dispatch("tail 999", &core_tx, &Telemetry::new());
+        assert_eq!(since_rx.recv().unwrap(), 999);
+        let json = reply.strip_prefix("OK ").expect(&reply);
+        assert!(!json.contains('\n'));
+        let back: storage::PendingData = serde_json::from_str(json).unwrap();
+        assert_eq!(back, pending);
+    }
+
+    #[test]
+    fn tail_without_a_timestamp_asks_for_everything() {
+        let (core_tx, since_rx) = answer_one_tail(storage::PendingData::default());
+        let reply = dispatch("tail", &core_tx, &Telemetry::new());
+        assert_eq!(since_rx.recv().unwrap(), i64::MIN);
+        assert!(reply.starts_with("OK {"), "{reply}");
+    }
+
+    #[test]
+    fn tail_with_a_bad_timestamp_is_an_error() {
+        let (core_tx, _core_rx) = channel();
+        assert_eq!(
+            dispatch("tail soon", &core_tx, &Telemetry::new()),
+            "ERR tail: 'soon' is not a timestamp"
         );
     }
 

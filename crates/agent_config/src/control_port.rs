@@ -76,9 +76,77 @@ pub fn send_command(port: u16, command: &str) -> anyhow::Result<String> {
     Ok(reply.trim().to_string())
 }
 
+/// The agent's reply to `status`, e.g.
+/// `OK recording=true session_id=3 started_at=1794916800000 buffered=2`.
+/// Parsed here so the tray (its icon) and the UI (its Start/Stop controls and
+/// the live session view, Phase 7) read it the same way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AgentStatus {
+    pub recording: bool,
+    /// The recording session, `None` when nothing is recording.
+    pub session_id: Option<i64>,
+    pub started_at: Option<i64>,
+}
+
+impl AgentStatus {
+    /// `None` for anything but an `OK` reply with a `recording=` field. The
+    /// other fields read as `None` when they're `-` or missing.
+    pub fn parse(reply: &str) -> Option<Self> {
+        let mut fields = reply.split_whitespace();
+        if fields.next() != Some("OK") {
+            return None;
+        }
+        let (mut recording, mut session_id, mut started_at) = (None, None, None);
+        for field in fields {
+            if let Some((key, value)) = field.split_once('=') {
+                match key {
+                    "recording" => recording = value.parse().ok(),
+                    "session_id" => session_id = value.parse().ok(),
+                    "started_at" => started_at = value.parse().ok(),
+                    _ => {}
+                }
+            }
+        }
+        Some(Self {
+            recording: recording?,
+            session_id,
+            started_at,
+        })
+    }
+
+    /// Asks the agent on `port`. `None` if it didn't answer (not running, or
+    /// a stale port file) rather than guessing a state.
+    pub fn query(port: u16) -> Option<Self> {
+        Self::parse(&send_command(port, "status").ok()?)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_reply_parses_into_its_fields() {
+        assert_eq!(
+            AgentStatus::parse("OK recording=true session_id=3 started_at=1000 buffered=2"),
+            Some(AgentStatus {
+                recording: true,
+                session_id: Some(3),
+                started_at: Some(1000),
+            })
+        );
+        assert_eq!(
+            AgentStatus::parse("OK recording=false session_id=- started_at=- buffered=0"),
+            Some(AgentStatus {
+                recording: false,
+                session_id: None,
+                started_at: None,
+            })
+        );
+        assert_eq!(AgentStatus::parse("ERR agent core unavailable"), None);
+        assert_eq!(AgentStatus::parse("OK something_else"), None);
+        assert_eq!(AgentStatus::parse(""), None);
+    }
 
     fn scratch_file(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(

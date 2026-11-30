@@ -129,7 +129,7 @@ impl CpuPerf {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProcessSample {
     pub pid: u32,
     pub name: String,
@@ -145,7 +145,7 @@ pub struct ProcessSample {
     pub thread_count: Option<u32>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MetricSample {
     pub ts: i64,
     pub cpu_pct: f32,
@@ -224,12 +224,33 @@ pub struct Event {
 }
 
 /// Event data not yet assigned an id, for batched inserts.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NewEvent {
     pub ts: i64,
     pub kind: String,
     pub value: f64,
     pub detail: Option<String>,
+}
+
+/// What the agent has recorded for the current session but not yet written
+/// to the database: its reply to the `tail` control command (Phase 7).
+///
+/// The agent writes in batches (every `flush_batch_size` samples or
+/// `flush_interval_ms`, 30 samples / 10 s by default) to keep disk writes
+/// down, so a reader polling the database alone is up to a whole flush
+/// behind. A live view reads both: the database for everything flushed,
+/// this for the rest. Defined here because it's made of storage types and
+/// both sides of the channel (agent and UI) already depend on this crate.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PendingData {
+    /// The recording session these belong to; `None` when nothing is
+    /// recording (then both lists are empty).
+    pub session_id: Option<i64>,
+    /// Buffered samples, oldest first.
+    pub samples: Vec<MetricSample>,
+    /// Buffered events, in the order they were detected (not always `ts`
+    /// order: a stall is stamped when it ends).
+    pub events: Vec<NewEvent>,
 }
 
 /// Owns the SQLite connection. Not `Sync` — callers that need the store from
@@ -447,10 +468,20 @@ impl Store {
     }
 
     pub fn events_for_session(&self, session_id: i64) -> Result<Vec<Event>> {
+        self.events_for_session_after(session_id, 0)
+    }
+
+    /// The session's events with an id above `after_id`, oldest first: what a
+    /// live view hasn't seen yet, given the highest id it has. By id rather
+    /// than by `ts` because events aren't written in `ts` order: Event Log
+    /// entries are correlated over the whole session when it stops, and land
+    /// with timestamps from anywhere in it.
+    pub fn events_for_session_after(&self, session_id: i64, after_id: i64) -> Result<Vec<Event>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, session_id, ts, kind, value, detail FROM events WHERE session_id = ?1 ORDER BY ts ASC",
+            "SELECT id, session_id, ts, kind, value, detail FROM events \
+             WHERE session_id = ?1 AND id > ?2 ORDER BY ts ASC, id ASC",
         )?;
-        let rows = stmt.query_map(params![session_id], |row| {
+        let rows = stmt.query_map(params![session_id, after_id], |row| {
             Ok(Event {
                 id: row.get(0)?,
                 session_id: row.get(1)?,
@@ -501,15 +532,26 @@ impl Store {
     }
 
     pub fn metrics_for_session(&self, session_id: i64) -> Result<Vec<MetricSample>> {
+        self.metrics_for_session_after(session_id, i64::MIN)
+    }
+
+    /// The session's samples with `ts` above `after_ts`, oldest first: what a
+    /// live view hasn't seen yet, given the newest sample it has. Samples are
+    /// written in `ts` order, unlike events, so the timestamp is enough.
+    pub fn metrics_for_session_after(
+        &self,
+        session_id: i64,
+        after_ts: i64,
+    ) -> Result<Vec<MetricSample>> {
         let mut stmt = self.conn.prepare(
             "SELECT ts, cpu_pct, cpu_per_core_json, mem_used_mb, mem_available_mb, disk_read_bps,
                     disk_write_bps, net_rx_bps, net_tx_bps, context_switches_per_sec,
                     page_faults_per_sec, gpu_pct, disk_queue_len, top_processes_json,
                     temps_json, cpu_freq_mhz, cpu_perf_pct, cpu_perf_limit_pct,
                     cpu_perf_limit_flags
-             FROM metrics WHERE session_id = ?1 ORDER BY ts ASC",
+             FROM metrics WHERE session_id = ?1 AND ts > ?2 ORDER BY ts ASC",
         )?;
-        let rows = stmt.query_map(params![session_id], |row| {
+        let rows = stmt.query_map(params![session_id, after_ts], |row| {
             let cpu_per_core_json: String = row.get(2)?;
             let top_json: String = row.get(13)?;
             let temps_json: Option<String> = row.get(14)?;
@@ -1293,6 +1335,64 @@ mod tests {
         assert_eq!(events.len(), 2);
         assert_eq!(events[0].kind, "stall");
         assert_eq!(events[1].detail.as_deref(), Some("exceeded 90%"));
+    }
+
+    /// What the live detail view (Phase 7) polls with: only rows it doesn't
+    /// have yet, and Event Log entries written at stop with timestamps from
+    /// the middle of the session still count as new.
+    #[test]
+    fn reads_after_a_point_return_only_newer_rows() {
+        let store = Store::open(":memory:").unwrap();
+        let id = store.start_session(0, None, None).unwrap();
+        let other = store.start_session(0, None, None).unwrap();
+        store
+            .insert_metrics_batch(id, &[minimal_sample(10), minimal_sample(20)])
+            .unwrap();
+        store
+            .insert_metrics_batch(other, &[minimal_sample(30)])
+            .unwrap();
+        let ts = |v: Vec<MetricSample>| v.iter().map(|s| s.ts).collect::<Vec<_>>();
+        assert_eq!(ts(store.metrics_for_session_after(id, 10).unwrap()), [20]);
+        assert_eq!(
+            ts(store.metrics_for_session_after(id, 20).unwrap()),
+            [0i64; 0]
+        );
+        assert_eq!(ts(store.metrics_for_session(id).unwrap()), [10, 20]);
+
+        let event = |ts| NewEvent {
+            ts,
+            kind: "stall".into(),
+            value: 1.0,
+            detail: None,
+        };
+        store.insert_events_batch(id, &[event(15)]).unwrap();
+        let seen = store.events_for_session(id).unwrap();
+        let last_id = seen.last().unwrap().id;
+        // Written later, but stamped earlier than what was already seen.
+        store.insert_events_batch(id, &[event(5)]).unwrap();
+        let new = store.events_for_session_after(id, last_id).unwrap();
+        assert_eq!(new.iter().map(|e| e.ts).collect::<Vec<_>>(), [5]);
+        assert_eq!(store.events_for_session(id).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn pending_data_roundtrips_through_json_on_one_line() {
+        let pending = PendingData {
+            session_id: Some(7),
+            samples: vec![minimal_sample(1)],
+            events: vec![NewEvent {
+                ts: 1,
+                kind: "stall".into(),
+                value: 80.0,
+                detail: Some("line one\nline two".into()),
+            }],
+        };
+        let json = serde_json::to_string(&pending).unwrap();
+        assert!(!json.contains('\n'), "the control channel is line-based");
+        let back: PendingData = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.session_id, Some(7));
+        assert_eq!(back.events, pending.events);
+        assert_eq!(back.samples[0].ts, 1);
     }
 
     /// What the UI's session list relies on to notice the agent's writes.

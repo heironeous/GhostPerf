@@ -3,16 +3,11 @@
 
 pub use agent_config::send_command;
 
-/// Whether the agent is currently recording, parsed from a `status` reply
-/// like `OK recording=true session_id=3 started_at=... buffered=2`.
-/// Returns `None` if the agent didn't reply at all (not running / wrong
-/// port) rather than guessing a state.
+/// Whether the agent is currently recording, from its `status` reply (see
+/// `agent_config::AgentStatus`). Returns `None` if the agent didn't reply at
+/// all (not running / wrong port) rather than guessing a state.
 pub fn is_recording(port: u16) -> Option<bool> {
-    let reply = send_command(port, "status").ok()?;
-    reply
-        .split_whitespace()
-        .find_map(|field| field.strip_prefix("recording="))
-        .and_then(|v| v.parse().ok())
+    agent_config::AgentStatus::query(port).map(|s| s.recording)
 }
 
 #[cfg(test)]
