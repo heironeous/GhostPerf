@@ -1,6 +1,9 @@
-use egui_plot::{HoverPosition, Legend, Line, Plot, PlotPoints, VLine};
-use storage::{Event, MetricSample, Session};
+use std::time::{Duration, Instant};
 
+use egui_plot::{HoverPosition, Legend, Line, Plot, PlotPoints, VLine};
+use storage::{Event, MetricSample, NewEvent, PendingData, Session};
+
+use crate::agent_link::AgentLink;
 use crate::app::Action;
 use crate::data::Db;
 use crate::export;
@@ -8,8 +11,31 @@ use crate::format::{
     format_celsius, format_datetime, format_duration, format_mb, format_mhz, format_pct,
     format_queue, format_rate,
 };
+use crate::live;
 use crate::process_agg::aggregate_processes;
 use crate::temps;
+
+/// How often a live view reads the database when no `tail` has come in
+/// (the agent isn't answering, or answers without new data). Cheap: two
+/// indexed queries for rows it doesn't have yet.
+const LIVE_DB_POLL: Duration = Duration::from_secs(1);
+
+/// What a view of a session that's still recording keeps between polls
+/// (Phase 7). Gone once the session has ended and its last data (including
+/// the Event Log entries correlated at stop) has been read.
+struct LiveFeed {
+    /// Highest event id read from the database: events aren't written in
+    /// `ts` order, so new ones are found by id (see `Store::events_for_session_after`).
+    last_event_id: i64,
+    /// The agent's buffered events from its latest `tail`, kept so they can
+    /// be re-checked against the database on every poll and dropped once
+    /// written.
+    buffered_events: Vec<NewEvent>,
+    /// `buffered_events` that aren't in `DetailView::events` yet: drawn on
+    /// the charts with the rest.
+    pending_events: Vec<Event>,
+    last_poll: Instant,
+}
 
 /// One y-axis width (ui points) for every chart *and* the overview strip.
 /// `egui_plot` otherwise sizes each plot's y-axis to its own tick labels
@@ -221,6 +247,9 @@ pub struct DetailView {
     /// Rename/delete failures, shown under the header next to those buttons.
     status: Option<String>,
     delete_confirm: bool,
+    /// `Some` while the session is recording: the view then keeps reading
+    /// new data as it arrives instead of showing a snapshot.
+    live: Option<LiveFeed>,
 }
 
 impl DetailView {
@@ -230,6 +259,12 @@ impl DetailView {
             .ok_or_else(|| anyhow::anyhow!("session {id} not found"))?;
         let metrics = db.metrics(id)?;
         let events = db.events(id)?;
+        let live = session.ended_at.is_none().then(|| LiveFeed {
+            last_event_id: events.iter().map(|e| e.id).max().unwrap_or(0),
+            buffered_events: Vec::new(),
+            pending_events: Vec::new(),
+            last_poll: Instant::now(),
+        });
         let label_edit = session.label.clone().unwrap_or_default();
         let default_ext = "csv";
         let export_path = agent_config::data_dir()
@@ -249,7 +284,89 @@ impl DetailView {
             export_status: None,
             status: None,
             delete_confirm: false,
+            live,
         })
+    }
+
+    /// Recorded events and, while live, the agent's not-yet-written ones.
+    fn all_events(&self) -> impl Iterator<Item = &Event> {
+        self.events
+            .iter()
+            .chain(self.live.iter().flat_map(|l| &l.pending_events))
+    }
+
+    /// While the session records: picks up the agent's latest `tail` (fetched
+    /// in the background by `AgentLink`) and whatever has reached the
+    /// database since the last poll, and appends both. Polls at least every
+    /// `LIVE_DB_POLL`, sooner when a `tail` comes in. See `live.rs` for why
+    /// the `tail` is fetched before the database is read.
+    fn update_live(&mut self, ctx: &egui::Context, db: &Db, link: &AgentLink) {
+        let Some(feed) = &self.live else {
+            link.watch(None);
+            return;
+        };
+        let id = self.session.id;
+        let last_ts = self.metrics.last().map(|m| m.ts);
+        link.watch(Some((id, last_ts.unwrap_or(i64::MIN))));
+        let tail = link.take_tail(id);
+        let since_poll = feed.last_poll.elapsed();
+        if tail.is_some() || since_poll >= LIVE_DB_POLL {
+            if let Err(e) = self.poll_live(db, tail) {
+                log::warn!("live update of session {id} failed: {e:#}");
+                self.status = Some(format!("Live update failed: {e:#}"));
+            }
+        }
+        if self.live.is_some() {
+            // Also what keeps the elapsed time in the header ticking.
+            ctx.request_repaint_after(LIVE_DB_POLL);
+        } else {
+            link.watch(None);
+        }
+    }
+
+    fn poll_live(&mut self, db: &Db, tail: Option<PendingData>) -> anyhow::Result<()> {
+        let id = self.session.id;
+        // Read before the data: the agent writes all of a session's data,
+        // Event Log entries included, before it sets `ended_at`, so once
+        // this shows an end, the reads below get the rest of the session.
+        let session = db.session(id)?;
+        let last_ts = self.metrics.last().map(|m| m.ts);
+        let Some(feed) = self.live.as_mut() else {
+            return Ok(());
+        };
+        feed.last_poll = Instant::now();
+        let from_db = db.metrics_after(id, last_ts.unwrap_or(i64::MIN))?;
+        let new_events = db.events_after(id, feed.last_event_id)?;
+
+        let (tail_samples, tail_events) = match tail {
+            Some(t) => (t.samples, Some(t.events)),
+            None => (Vec::new(), None),
+        };
+        self.metrics
+            .extend(live::merge_new_samples(last_ts, from_db, tail_samples));
+        if let Some(max_id) = new_events.iter().map(|e| e.id).max() {
+            feed.last_event_id = max_id;
+            self.events.extend(new_events);
+            self.events.sort_by_key(|e| e.ts);
+        }
+        if let Some(tail_events) = tail_events {
+            feed.buffered_events = tail_events;
+        }
+        feed.pending_events = live::pending_events(id, &feed.buffered_events, &self.events);
+
+        match session {
+            Some(s) if s.ended_at.is_some() => {
+                log::info!("session {id} ended; live view stopped");
+                self.session.ended_at = s.ended_at;
+                self.live = None;
+            }
+            Some(_) => {}
+            None => {
+                self.status = Some("This session no longer exists.".into());
+                self.live = None;
+            }
+        }
+        Ok(())
     }
 
     /// Selection (seconds-since-start) converted back to an absolute
@@ -263,8 +380,9 @@ impl DetailView {
         })
     }
 
-    pub fn ui(&mut self, ui: &mut egui::Ui, db: &Db) -> Option<Action> {
+    pub fn ui(&mut self, ui: &mut egui::Ui, db: &Db, link: &AgentLink) -> Option<Action> {
         let mut action = None;
+        self.update_live(ui.ctx(), db, link);
 
         ui.horizontal(|ui| {
             if ui.button("← Sessions").clicked() {
@@ -273,10 +391,31 @@ impl DetailView {
             ui.separator();
             ui.label(format!("Session #{}", self.session.id));
             ui.label(format_datetime(self.session.started_at));
-            ui.label(format_duration(
-                self.session.started_at,
-                self.session.ended_at,
-            ));
+            if self.live.is_some() {
+                ui.label(format_duration(
+                    self.session.started_at,
+                    Some(live::now_millis()),
+                ));
+                if link.is_recording(self.session.id) {
+                    ui.colored_label(egui::Color32::RED, "● Recording");
+                } else {
+                    // A session left open by an agent that crashed looks
+                    // the same in the database until the agent restarts and
+                    // closes it; don't present it as live data.
+                    ui.colored_label(egui::Color32::YELLOW, "● Recording?")
+                        .on_hover_text(
+                            "The agent isn't answering, so this shows only what it has \
+                             written to the database so far (every 10 s by default). If \
+                             the agent stopped unexpectedly, it closes this session the \
+                             next time it starts.",
+                        );
+                }
+            } else {
+                ui.label(format_duration(
+                    self.session.started_at,
+                    self.session.ended_at,
+                ));
+            }
         });
 
         ui.horizontal(|ui| {
@@ -314,7 +453,11 @@ impl DetailView {
         }
 
         if self.metrics.is_empty() {
-            ui.label("No samples recorded for this session.");
+            ui.label(if self.live.is_some() {
+                "Waiting for the first sample…"
+            } else {
+                "No samples recorded for this session."
+            });
             return action;
         }
 
@@ -343,7 +486,8 @@ impl DetailView {
 
     fn charts(&mut self, ui: &mut egui::Ui) {
         let link_group = egui::Id::unique(("ghostperf-link", self.session.id));
-        let events = &self.events;
+        let events: Vec<&Event> = self.all_events().collect();
+        let events = &events;
         let seconds_of = |ts: i64| (ts - self.session.started_at) as f64 / 1000.0;
 
         let cpu_points: PlotPoints = self
@@ -747,7 +891,10 @@ impl DetailView {
             }
             let file = std::fs::File::create(path)?;
             if self.export_as_json {
-                export::export_json(&self.session, &self.metrics, &self.events, file)?;
+                // What's on screen, so while live also the events the agent
+                // hasn't written yet.
+                let events: Vec<Event> = self.all_events().cloned().collect();
+                export::export_json(&self.session, &self.metrics, &events, file)?;
             } else {
                 export::export_csv(&self.metrics, file)?;
             }

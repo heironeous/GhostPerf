@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+use crate::agent_link::AgentLink;
 use crate::data::Db;
 use crate::views::{session_detail, session_list, settings};
 
@@ -23,10 +24,11 @@ pub struct GhostPerfApp {
     db_path: PathBuf,
     db_open_error: Option<String>,
     view: View,
+    link: AgentLink,
 }
 
 impl GhostPerfApp {
-    pub fn new(db_path: PathBuf) -> Self {
+    pub fn new(link: AgentLink, db_path: PathBuf) -> Self {
         let (db, db_open_error) = match Db::open(&db_path) {
             Ok(db) => (Some(db), None),
             Err(e) => (None, Some(format!("{e:#}"))),
@@ -40,6 +42,7 @@ impl GhostPerfApp {
             db_path,
             db_open_error,
             view,
+            link,
         }
     }
 
@@ -108,11 +111,19 @@ impl eframe::App for GhostPerfApp {
             }
 
             let Some(db) = &self.db else { return };
+            let link = &self.link;
             let action = egui::ScrollArea::vertical()
                 .show(ui, |ui| match &mut self.view {
-                    View::Sessions(v) => v.ui(ui, db),
-                    View::Detail(v) => v.ui(ui, db),
-                    View::Settings(v) => v.ui(ui),
+                    View::Sessions(v) => {
+                        link.watch(None);
+                        v.ui(ui, db)
+                    }
+                    // Watches its own session while it's live.
+                    View::Detail(v) => v.ui(ui, db, link),
+                    View::Settings(v) => {
+                        link.watch(None);
+                        v.ui(ui)
+                    }
                 })
                 .inner;
             if let Some(action) = action {

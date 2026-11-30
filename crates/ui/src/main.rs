@@ -2,11 +2,13 @@
 // process should show (same reasoning as agent/tray — see crates/logging).
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod agent_link;
 mod app;
 mod data;
 mod export;
 mod format;
 mod icon;
+mod live;
 mod process_agg;
 mod temps;
 mod views;
@@ -24,6 +26,12 @@ fn main() -> eframe::Result {
     )
     .unwrap_or_default();
     let db_path = config.resolved_db_path();
+    // How often to fetch new data for a live session (Phase 7): every
+    // sample, but at least once a second (a 10 s sample interval shouldn't
+    // mean noticing the session ended 10 s late) and at most four times
+    // (each `tail` is a round trip to the agent's core thread).
+    let live_interval =
+        std::time::Duration::from_millis(config.sample_interval_ms.clamp(250, 1000));
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -38,7 +46,8 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             icon::apply(cc);
-            Ok(Box::new(app::GhostPerfApp::new(db_path)))
+            let link = agent_link::AgentLink::start(cc.egui_ctx.clone(), live_interval);
+            Ok(Box::new(app::GhostPerfApp::new(link, db_path)))
         }),
     )
 }

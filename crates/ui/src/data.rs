@@ -48,6 +48,16 @@ impl Db {
         Ok(self.store.events_for_session(id)?)
     }
 
+    /// Samples newer than `after_ts`, for a live view (Phase 7).
+    pub fn metrics_after(&self, id: i64, after_ts: i64) -> anyhow::Result<Vec<MetricSample>> {
+        Ok(self.store.metrics_for_session_after(id, after_ts)?)
+    }
+
+    /// Events with an id above `after_id`, for a live view (Phase 7).
+    pub fn events_after(&self, id: i64, after_id: i64) -> anyhow::Result<Vec<Event>> {
+        Ok(self.store.events_for_session_after(id, after_id)?)
+    }
+
     pub fn rename(&self, id: i64, label: Option<&str>) -> anyhow::Result<()> {
         Ok(self.store.rename_session(id, label)?)
     }
