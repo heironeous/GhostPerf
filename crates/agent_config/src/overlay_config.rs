@@ -30,7 +30,10 @@ pub struct OverlayConfig {
     /// floats are 64-bit: an `f32` 0.85 was written to the generated
     /// `overlay.toml` as `0.8500000238418579`.
     pub opacity: f64,
-    /// How often to poll the agent's `live` command and repaint.
+    /// The least time between two readings the overlay shows. It shows each
+    /// sample as the agent takes it (the same moment the UI's live view
+    /// updates), skipping samples only when they come faster than this.
+    /// Also how often the window re-asserts itself on top.
     pub refresh_interval_ms: u64,
     /// Global hotkey that toggles the overlay on/off, in `global_hotkey`'s
     /// accelerator string syntax (e.g. `"Ctrl+Alt+O"`). An unparsable value

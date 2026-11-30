@@ -1,6 +1,7 @@
 //! The UI's connection to the running agent, on a background thread (Phase
 //! 7): its `status` every second, and while a view watches a recording
-//! session, that session's `tail` (see `live.rs`).
+//! session, that session's `tail` (see `live.rs`) each time the agent takes
+//! a sample.
 //!
 //! Off the UI thread because a control-channel request can block: a stale
 //! `agent.port` (the agent crashed) can take the whole 500 ms connect
@@ -36,14 +37,14 @@ pub struct AgentLink {
 
 impl AgentLink {
     /// Starts the polling thread. It ends by itself once the `AgentLink` is
-    /// dropped. `interval` is how often to poll while watching a session;
-    /// status alone is polled at most once a second.
-    pub fn start(ctx: egui::Context, interval: Duration) -> Self {
+    /// dropped. While a view watches the recording session it asks once per
+    /// sample, as the agent takes it; otherwise for status once a second.
+    pub fn start(ctx: egui::Context) -> Self {
         let shared = Arc::new(Mutex::new(Shared::default()));
         let weak = Arc::downgrade(&shared);
         std::thread::Builder::new()
             .name("agent-link".into())
-            .spawn(move || poll_loop(weak, ctx, interval))
+            .spawn(move || poll_loop(weak, ctx))
             .expect("failed to start the agent link thread");
         Self { shared }
     }
@@ -93,8 +94,12 @@ impl AgentLink {
     }
 }
 
-fn poll_loop(shared: Weak<Mutex<Shared>>, ctx: egui::Context, interval: Duration) {
+fn poll_loop(shared: Weak<Mutex<Shared>>, ctx: egui::Context) {
     let port_file = agent_config::port_file_path();
+    // The newest sample the agent has said it took, for `live <after_ts>`.
+    let mut last_sample_ts = 0;
+    // Whether the last status said the watched session is recording.
+    let mut following = false;
     loop {
         let Some(strong) = shared.upgrade() else {
             return; // the UI is gone
@@ -105,7 +110,29 @@ fn poll_loop(shared: Weak<Mutex<Shared>>, ctx: egui::Context, interval: Duration
 
         // Re-read on every poll: the agent picks a new port on every start.
         let port = agent_config::read_port_file(&port_file);
+        // While following a recording, wait for the agent's next sample
+        // rather than sleeping: the overlay waits on the same command, so
+        // both show a new sample at the same moment instead of each on its
+        // own timer, up to a whole interval apart. The sampler hands the
+        // sample to the core before waking anyone, so the `tail` below
+        // carries it.
+        let mut waited_for_sample = false;
+        if let (Some(port), Some(_), true) = (port, watch, following) {
+            let asked = Instant::now();
+            if let Some(ts) = wait_for_sample(port, last_sample_ts) {
+                waited_for_sample = ts != last_sample_ts;
+                last_sample_ts = ts;
+            }
+            // An agent from before `live <after_ts>` answers at once.
+            if !waited_for_sample && asked.elapsed() < MIN_REPOLL {
+                std::thread::sleep(MIN_REPOLL);
+            }
+        }
         let status = port.and_then(AgentStatus::query);
+        following = matches!(
+            (watch, status),
+            (Some((id, _)), Some(s)) if s.recording && s.session_id == Some(id)
+        );
         let tail = match (port, watch, status) {
             (Some(port), Some((id, since)), Some(s)) if s.session_id == Some(id) => {
                 let requested = Instant::now();
@@ -127,18 +154,40 @@ fn poll_loop(shared: Weak<Mutex<Shared>>, ctx: egui::Context, interval: Duration
                 s.tail = Some((requested, tail));
             }
         }
-        let watching = s.watch.is_some();
         drop(s);
         drop(strong);
         if changed {
             ctx.request_repaint();
         }
-        std::thread::sleep(if watching {
-            interval
-        } else {
-            Duration::from_secs(1)
-        });
+        // Following: the wait for the next sample at the top of the loop
+        // paces it. Otherwise this only keeps the top bar's recording state
+        // current.
+        if !following {
+            std::thread::sleep(Duration::from_secs(1));
+        }
     }
+}
+
+/// The least time between two `live` requests that didn't wait for a new
+/// sample, so an agent that answers at once isn't asked in a tight loop.
+const MIN_REPOLL: Duration = Duration::from_millis(250);
+
+/// `live <after_ts>`: returns once the agent has a sample newer than
+/// `after_ts` (or after its longest wait), with that sample's `ts`. `None`
+/// when there's no sample or no answer.
+fn wait_for_sample(port: u16, after_ts: i64) -> Option<i64> {
+    let reply = agent_config::send_command(port, &format!("live {after_ts}")).ok()?;
+    live_reply_ts(&reply)
+}
+
+/// The `ts=` of a `live` reply.
+fn live_reply_ts(reply: &str) -> Option<i64> {
+    reply
+        .strip_prefix("OK ")?
+        .split(' ')
+        .find_map(|field| field.strip_prefix("ts="))?
+        .parse()
+        .ok()
 }
 
 /// `tail <since>`, parsed. `None` for no reply, an error reply, or JSON this
@@ -177,6 +226,21 @@ mod tests {
         assert!(parse_tail_reply("OK not json").is_none());
         // An older agent without `tail` answers like any unknown command.
         assert!(parse_tail_reply("ERR unknown command 'tail'").is_none());
+    }
+
+    #[test]
+    fn live_reply_timestamp() {
+        assert_eq!(
+            live_reply_ts("OK cpu_pct=1.0 mem_used_pct=- age_ms=3 ts=1700000000123"),
+            Some(1_700_000_000_123)
+        );
+        assert_eq!(
+            live_reply_ts("OK cpu_pct=1.0 age_ms=3"),
+            None,
+            "older agent"
+        );
+        assert_eq!(live_reply_ts("OK no_data_yet"), None);
+        assert_eq!(live_reply_ts("ERR live: 'x' is not a timestamp"), None);
     }
 
     #[test]

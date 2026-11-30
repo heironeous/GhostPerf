@@ -142,13 +142,18 @@ fn run() -> anyhow::Result<()> {
                 sampling_loop::Step::Sample => {
                     sampler.set_top_n(live.top_n_processes());
                     let sample = sampler.sample(now_millis());
-                    telemetry.publish(&sample);
+                    let snapshot = telemetry::LiveSnapshot::from_sample(&sample);
                     // Only persisted if a session is actually recording
                     // (core::run's CoreMsg::Sample handler checks that) —
-                    // publishing above happens either way, so the overlay
+                    // publishing below happens either way, so the overlay
                     // gets live numbers with no session active at all.
                     // Err: the core thread has shut down, so stop sampling.
-                    core_tx.send(core::CoreMsg::Sample(sample)).is_ok()
+                    let core_alive = core_tx.send(core::CoreMsg::Sample(sample)).is_ok();
+                    // After the send: publishing wakes the UI's live view,
+                    // which then asks the core for `tail` and must find this
+                    // sample there (see `Telemetry::publish`).
+                    telemetry.publish(snapshot);
+                    core_alive
                 }
             });
         });
