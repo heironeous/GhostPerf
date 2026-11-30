@@ -7,6 +7,12 @@ use crate::core::CoreMsg;
 use crate::now_millis;
 use crate::telemetry::Telemetry;
 
+/// The longest `live <after_ts>` waits for a newer sample. Under the
+/// clients' 2 s read timeout (`agent_config::send_command`), so a slow
+/// sample interval (up to a minute) shows as an unchanged reply, after which
+/// the client asks again, rather than as a failed request.
+const LIVE_MAX_WAIT: std::time::Duration = std::time::Duration::from_millis(1500);
+
 /// Binds the loopback-only control socket on an OS-assigned free port (see
 /// `agent_config::control_port` for why the port isn't fixed). Kept
 /// separate from `serve` so the caller can bind on the main thread and treat
@@ -17,8 +23,9 @@ pub fn bind() -> std::io::Result<TcpListener> {
 }
 
 /// Loopback-only control server. Accepts one newline-terminated command per
-/// connection (`start [label]`, `stop`, `status`, `reload`, `live`,
-/// `shutdown`) and replies with a single line before closing. Binding to
+/// connection (`start [label]`, `stop`, `status`, `reload`, `live [after_ts]`,
+/// `tail [since_ts]`, `shutdown`) and replies with a single line before
+/// closing. Binding to
 /// 127.0.0.1 keeps it off the network entirely — this is a same-machine
 /// control channel, not a remote API.
 pub fn serve(listener: TcpListener, core_tx: Sender<CoreMsg>, telemetry: Arc<Telemetry>) {
@@ -137,25 +144,69 @@ fn dispatch(line: &str, core_tx: &Sender<CoreMsg>, telemetry: &Telemetry) -> Str
         // nothing is recording, so a response with no data yet (the
         // sampler hasn't ticked since this lease started) is expected on
         // the very first poll or two, not an error.
-        // The temperature fields (Phase 8) came later; an older overlay
-        // skips keys it doesn't know, so adding fields doesn't break it.
-        "live" => match telemetry.poll(now_millis()) {
-            Some(s) => {
-                let opt = |v: Option<f32>| v.map_or_else(|| "-".to_string(), |v| format!("{v:.1}"));
-                format!(
-                    "OK cpu_pct={:.1} mem_used_pct={} gpu_pct={} cpu_temp_c={} gpu_temp_c={} \
-                     board_temp_c={} age_ms={}",
-                    s.cpu_pct,
-                    opt(s.mem_used_pct),
-                    opt(s.gpu_pct),
-                    opt(s.cpu_temp_c),
-                    opt(s.gpu_temp_c),
-                    opt(s.board_temp_c),
-                    (now_millis() - s.ts).max(0)
-                )
+        // The temperature fields (Phase 8) and `ts` came later; an older
+        // overlay skips keys it doesn't know, so adding fields doesn't break
+        // it.
+        // `live <after_ts>` waits (up to LIVE_MAX_WAIT) for a sample newer
+        // than `after_ts`, the `ts` of the last reply: the overlay and the
+        // UI's live view both wait here, so both are woken by the same
+        // sample instead of each finding it on its own timer, up to a whole
+        // interval apart. Plain `live` answers at once, as before.
+        "live" => {
+            let snapshot = match arg.as_deref().map(str::trim) {
+                None | Some("") => telemetry.poll(now_millis()),
+                Some(s) => match s.parse() {
+                    Ok(after_ts) => telemetry.wait_newer(now_millis(), after_ts, LIVE_MAX_WAIT),
+                    Err(_) => return format!("ERR live: '{s}' is not a timestamp"),
+                },
+            };
+            match snapshot {
+                Some(s) => {
+                    let opt =
+                        |v: Option<f32>| v.map_or_else(|| "-".to_string(), |v| format!("{v:.1}"));
+                    format!(
+                        "OK cpu_pct={:.1} mem_used_pct={} gpu_pct={} cpu_temp_c={} gpu_temp_c={} \
+                         board_temp_c={} age_ms={} ts={}",
+                        s.cpu_pct,
+                        opt(s.mem_used_pct),
+                        opt(s.gpu_pct),
+                        opt(s.cpu_temp_c),
+                        opt(s.gpu_temp_c),
+                        opt(s.board_temp_c),
+                        (now_millis() - s.ts).max(0),
+                        s.ts
+                    )
+                }
+                None => "OK no_data_yet".to_string(),
             }
-            None => "OK no_data_yet".to_string(),
-        },
+        }
+        // Phase 7's live session view: the recording session's samples and
+        // events still in the agent's write buffer, as `OK <json>` on one
+        // line (`storage::PendingData`; JSON never contains a raw newline).
+        // The client merges it with what it reads from the database, which
+        // is up to a whole flush (10 s by default) behind. `since_ts` is the
+        // newest sample the client already has, so a poll every second
+        // carries one or two samples rather than the whole buffer.
+        "tail" => {
+            let since_ts = match arg.as_deref().map(str::trim) {
+                None | Some("") => i64::MIN,
+                Some(s) => match s.parse() {
+                    Ok(ts) => ts,
+                    Err(_) => return format!("ERR tail: '{s}' is not a timestamp"),
+                },
+            };
+            let (reply, rx) = channel();
+            if core_tx.send(CoreMsg::Tail { since_ts, reply }).is_err() {
+                return "ERR agent core unavailable".to_string();
+            }
+            match rx.recv() {
+                Ok(pending) => match serde_json::to_string(&pending) {
+                    Ok(json) => format!("OK {json}"),
+                    Err(e) => format!("ERR tail: {e}"),
+                },
+                Err(_) => "ERR no reply from agent core".to_string(),
+            }
+        }
         "shutdown" => {
             let _ = core_tx.send(CoreMsg::Shutdown);
             "OK shutting_down".to_string()
@@ -201,11 +252,42 @@ mod tests {
     fn live_reports_the_latest_published_sample() {
         let (core_tx, _core_rx) = channel();
         let telemetry = Telemetry::new();
-        telemetry.publish(&sample(now_millis(), 42.0));
+        publish(&telemetry, sample(1234, 42.0));
         let reply = dispatch("live", &core_tx, &telemetry);
         assert!(
-            reply.starts_with("OK cpu_pct=42.0 mem_used_pct=") && reply.contains("gpu_pct=5.0"),
+            reply.starts_with("OK cpu_pct=42.0 mem_used_pct=")
+                && reply.contains("gpu_pct=5.0")
+                && reply.ends_with(" ts=1234"),
             "{reply}"
+        );
+    }
+
+    fn publish(telemetry: &Telemetry, sample: MetricSample) {
+        telemetry.publish(crate::telemetry::LiveSnapshot::from_sample(&sample));
+    }
+
+    #[test]
+    fn live_with_a_timestamp_waits_for_a_newer_sample() {
+        let (core_tx, _core_rx) = channel();
+        let telemetry = Arc::new(Telemetry::new());
+        publish(&telemetry, sample(1000, 1.0));
+        // Already newer than asked for: answered at once.
+        assert!(dispatch("live 999", &core_tx, &telemetry).ends_with(" ts=1000"));
+
+        let publisher = {
+            let telemetry = telemetry.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                publish(&telemetry, sample(2000, 2.0));
+            })
+        };
+        let reply = dispatch("live 1000", &core_tx, &telemetry);
+        assert!(reply.ends_with(" ts=2000"), "{reply}");
+        publisher.join().unwrap();
+
+        assert_eq!(
+            dispatch("live soon", &core_tx, &telemetry),
+            "ERR live: 'soon' is not a timestamp"
         );
     }
 
@@ -225,11 +307,60 @@ mod tests {
             t("GPU 1", SensorKind::Gpu, 71.5),
             t(r"ACPI \_TZ.TZ00", SensorKind::Board, 27.85),
         ];
-        telemetry.publish(&s);
+        publish(&telemetry, s);
         let reply = dispatch("live", &core_tx, &telemetry);
         assert!(
             reply.contains(" cpu_temp_c=- gpu_temp_c=71.5 board_temp_c=27.9 age_ms="),
             "{reply}"
+        );
+    }
+
+    /// A stand-in core thread that answers one `Tail` with the given data
+    /// and records the `since_ts` it was asked for.
+    fn answer_one_tail(
+        pending: storage::PendingData,
+    ) -> (Sender<CoreMsg>, std::sync::mpsc::Receiver<i64>) {
+        let (core_tx, core_rx) = channel();
+        let (since_tx, since_rx) = channel();
+        std::thread::spawn(move || {
+            if let Ok(CoreMsg::Tail { since_ts, reply }) = core_rx.recv() {
+                let _ = since_tx.send(since_ts);
+                let _ = reply.send(pending);
+            }
+        });
+        (core_tx, since_rx)
+    }
+
+    #[test]
+    fn tail_replies_with_the_pending_data_as_one_json_line() {
+        let pending = storage::PendingData {
+            session_id: Some(3),
+            samples: vec![sample(1000, 12.0)],
+            events: Vec::new(),
+        };
+        let (core_tx, since_rx) = answer_one_tail(pending.clone());
+        let reply = dispatch("tail 999", &core_tx, &Telemetry::new());
+        assert_eq!(since_rx.recv().unwrap(), 999);
+        let json = reply.strip_prefix("OK ").expect(&reply);
+        assert!(!json.contains('\n'));
+        let back: storage::PendingData = serde_json::from_str(json).unwrap();
+        assert_eq!(back, pending);
+    }
+
+    #[test]
+    fn tail_without_a_timestamp_asks_for_everything() {
+        let (core_tx, since_rx) = answer_one_tail(storage::PendingData::default());
+        let reply = dispatch("tail", &core_tx, &Telemetry::new());
+        assert_eq!(since_rx.recv().unwrap(), i64::MIN);
+        assert!(reply.starts_with("OK {"), "{reply}");
+    }
+
+    #[test]
+    fn tail_with_a_bad_timestamp_is_an_error() {
+        let (core_tx, _core_rx) = channel();
+        assert_eq!(
+            dispatch("tail soon", &core_tx, &Telemetry::new()),
+            "ERR tail: 'soon' is not a timestamp"
         );
     }
 

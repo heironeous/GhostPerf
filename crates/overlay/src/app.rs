@@ -6,8 +6,8 @@ use agent_config::{OverlayConfig, OverlayCorner};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 
 use crate::commands::Command;
-use crate::live_reply::{self, LiveReading};
 use crate::native_window::NativeWindow;
+use crate::poller::{Poller, Reading};
 
 /// Fixed logical size (DPI-independent egui points — see `OverlayConfig`'s
 /// doc on `margin_px`) for the small readout: four rows (`LiveReading::rows`),
@@ -55,12 +55,6 @@ const SETTLE: Duration = Duration::from_millis(500);
 /// grabbed and isn't click-through right now.
 const EDIT_ACCENT: egui::Color32 = egui::Color32::from_rgb(255, 176, 32);
 
-enum Reading {
-    NotRunning,
-    Waiting,
-    Live(LiveReading),
-}
-
 #[derive(Clone, Copy)]
 enum Placement {
     /// Move to the remembered position (`OverlayConfig::position`). The
@@ -83,9 +77,7 @@ enum Placement {
 
 pub struct OverlayApp {
     config: OverlayConfig,
-    port_file: PathBuf,
-    next_poll: Instant,
-    reading: Reading,
+    poller: Poller,
     placement: Placement,
     visible: bool,
     /// Held only to keep the registration alive (its `Drop` unregisters
@@ -116,6 +108,7 @@ impl OverlayApp {
         hotkey_id: Option<u32>,
         window: NativeWindow,
         commands: Receiver<Command>,
+        poller: Poller,
     ) -> Self {
         let placement = if config.position.is_some() {
             Placement::Saved
@@ -126,9 +119,7 @@ impl OverlayApp {
         };
         Self {
             placement,
-            port_file: agent_config::port_file_path(),
-            next_poll: Instant::now(),
-            reading: Reading::Waiting,
+            poller,
             visible: true,
             _hotkey_manager: hotkey_manager,
             hotkey_id,
@@ -257,8 +248,9 @@ impl eframe::App for OverlayApp {
         // the extended style.
         self.window.ensure(self.editing);
         // Still cheap while hidden: just the hotkey channel above, no
-        // polling the agent or painting. See TODO.md Phase 6's footprint
+        // asking the agent or painting. See TODO.md Phase 6's footprint
         // requirement.
+        self.poller.set_active(self.visible);
         ctx.request_repaint_after(self.refresh_interval());
     }
 
@@ -266,7 +258,6 @@ impl eframe::App for OverlayApp {
         let ctx = ui.ctx().clone();
         self.poll_hotkey(&ctx);
         self.update_placement(&ctx);
-        self.maybe_poll();
         // Here rather than in `logic`: only while visible, at the refresh
         // rate, so a newly activated topmost window covers it for at most
         // one refresh interval.
@@ -277,8 +268,10 @@ impl eframe::App for OverlayApp {
         // Only repaint on the configured cadence, not continuously — this
         // is most of what keeps an always-running overlay's footprint
         // negligible (TODO.md Phase 6), the same technique already used
-        // for the UI and tray's idle cost.
+        // for the UI and tray's idle cost. A new reading repaints at once
+        // as well (the poller asks for it), so it isn't held back to here.
         ctx.request_repaint_after(self.refresh_interval());
+        let reading = self.poller.reading();
 
         // egui labels are selectable by default, which shows a text cursor
         // over them in edit mode, as if a press would select text, when a
@@ -307,7 +300,7 @@ impl eframe::App for OverlayApp {
                     ui.colored_label(text, "in the tray to lock");
                     return;
                 }
-                match &self.reading {
+                match &reading {
                     Reading::NotRunning => {
                         ui.colored_label(text, "GhostPerf agent not running");
                     }
@@ -332,27 +325,17 @@ impl eframe::App for OverlayApp {
     }
 }
 
+pub fn refresh_interval(config: &OverlayConfig) -> Duration {
+    Duration::from_millis(config.refresh_interval_ms.max(50))
+}
+
 fn current_position(ctx: &egui::Context) -> Option<egui::Pos2> {
     ctx.input(|i| i.viewport().outer_rect).map(|rect| rect.min)
 }
 
 impl OverlayApp {
     fn refresh_interval(&self) -> Duration {
-        Duration::from_millis(self.config.refresh_interval_ms.max(50))
-    }
-
-    fn maybe_poll(&mut self) {
-        if Instant::now() < self.next_poll {
-            return;
-        }
-        self.next_poll = Instant::now() + self.refresh_interval();
-        self.reading = match agent_config::read_port_file(&self.port_file) {
-            None => Reading::NotRunning,
-            Some(port) => match agent_config::send_command(port, "live") {
-                Ok(reply) => live_reply::parse(&reply).map_or(Reading::Waiting, Reading::Live),
-                Err(_) => Reading::NotRunning,
-            },
-        };
+        refresh_interval(&self.config)
     }
 
     /// Moves the window toward its configured monitor/corner, retrying

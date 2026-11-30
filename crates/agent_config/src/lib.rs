@@ -7,7 +7,7 @@ mod control_port;
 mod overlay_config;
 
 pub use control_port::{
-    port_file_path, read_port_file, remove_port_file, send_command, write_port_file,
+    port_file_path, read_port_file, remove_port_file, send_command, write_port_file, AgentStatus,
 };
 pub use overlay_config::{OverlayConfig, OverlayCorner, OVERLAY_EDIT_OFF, OVERLAY_EDIT_ON};
 

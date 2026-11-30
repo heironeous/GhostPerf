@@ -143,6 +143,18 @@ Same setup as the UI's section just above (`mesa-vulkan-drivers`, `libxkbcommon-
   ```
 - Window position is checkable for real too: `xdotool getwindowgeometry "$WIN"` against the monitor size Xvfb was started with and `OverlayConfig`'s `corner`/`margin_px` — this is what first confirmed `app.rs::corner_position`'s math against a real X server, not just its unit tests.
 
+## Smoke-testing the UI on Windows
+
+On a real Windows machine that's also someone's working desktop (as for Phase 7), don't move the real mouse or raise windows over their work. What works and what doesn't, from that session:
+
+- **Capture with `PrintWindow(hwnd, hdc, 3)`** (`PW_CLIENTONLY | PW_RENDERFULLCONTENT`; the second flag is what captures a DirectX-rendered window instead of a black box). It captures the window's own content even when other windows cover it. A screen copy (`Graphics.CopyFromScreen`) captures whatever is on top instead, and `SetForegroundWindow` from a background process is refused, so the window can't be reliably raised first.
+- **Input posted as window messages doesn't reach egui.** On the first posted `WM_MOUSEMOVE`, winit calls `TrackMouseEvent`. The real cursor isn't over the window, so Windows sends `WM_MOUSELEAVE` straight away and egui forgets the pointer before the click arrives. Posting move, down and up in one burst didn't help either.
+- **So open the view you need from the command line and drive the agent directly:** `ghostperf-ui --session <id>` or `--live` (Phase 7), with `start`/`stop` sent to the agent's control port. To see below the fold, make the window taller than the page with `SetWindowPos(hwnd, 0, 0, 0, w, h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOMOVE)`, which resizes it without raising it. The window can be taller than the screen.
+- **Use a scratch `APPDATA`** for test agents (`$env:APPDATA = <scratch dir>` before `Start-Process`), so an installed GhostPerf's own agent and tray keep running untouched. To keep a long test recording alive while rebuilding, run a copy of `ghostperf-agent.exe` from outside `target\`.
+- **`cargo test -p ui` doesn't rebuild `target\debug\ghostperf-ui.exe`**, only the test binary. Run `cargo build` before launching, or you're looking at the previous build.
+
+Anything that needs real clicks or drags is then left as "not verified" in `TODO.md` for a run where someone can drive it by hand.
+
 ## Observing the windowless binaries (logs)
 
 On Windows the agent and tray are GUI-subsystem binaries (`#![cfg_attr(windows, windows_subsystem = "windows")]`), so they never print to a console. Their output is in `%APPDATA%\GhostPerf\logs\{agent,tray}.log` (`$TMPDIR/GhostPerf/logs` on Linux). Read those after a smoke test instead of watching a terminal. Two consequences when testing on Windows:

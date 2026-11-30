@@ -1,6 +1,7 @@
 //! Parses the agent's `live` control-channel reply (see
 //! `crates/agent/src/ipc.rs`): `OK cpu_pct=12.3 mem_used_pct=45.6
-//! gpu_pct=- cpu_temp_c=- gpu_temp_c=61.5 board_temp_c=27.9 age_ms=123`,
+//! gpu_pct=- cpu_temp_c=- gpu_temp_c=61.5 board_temp_c=27.9 age_ms=123
+//! ts=1700000000123`,
 //! or `OK no_data_yet` before the sampler has ticked since this lease
 //! started. The temperature fields came later (Phase 8): an older agent
 //! leaves them out, and they read as unavailable.
@@ -15,6 +16,9 @@ pub struct LiveReading {
     pub gpu_temp_c: Option<f32>,
     pub board_temp_c: Option<f32>,
     pub age_ms: i64,
+    /// When the sample was taken (ms since the epoch), to ask for the next
+    /// one with `live <ts>`. `None` from an agent that predates it.
+    pub ts: Option<i64>,
 }
 
 impl LiveReading {
@@ -53,6 +57,7 @@ pub fn parse(reply: &str) -> Option<LiveReading> {
     let mut gpu_temp_c = None;
     let mut board_temp_c = None;
     let mut age_ms = None;
+    let mut ts = None;
     for field in rest.split(' ') {
         let (key, value) = field.split_once('=')?;
         match key {
@@ -63,6 +68,7 @@ pub fn parse(reply: &str) -> Option<LiveReading> {
             "gpu_temp_c" => gpu_temp_c = value.parse().ok(),
             "board_temp_c" => board_temp_c = value.parse().ok(),
             "age_ms" => age_ms = value.parse().ok(),
+            "ts" => ts = value.parse().ok(),
             _ => {}
         }
     }
@@ -75,6 +81,7 @@ pub fn parse(reply: &str) -> Option<LiveReading> {
         gpu_temp_c,
         board_temp_c,
         age_ms: age_ms?,
+        ts,
     })
 }
 
@@ -89,6 +96,9 @@ mod tests {
         assert_eq!(r.mem_used_pct, Some(45.6));
         assert_eq!(r.gpu_pct, Some(7.0));
         assert_eq!(r.age_ms, 123);
+        assert_eq!(r.ts, None, "an agent from before `ts`");
+        let r = parse("OK cpu_pct=1.0 age_ms=5 ts=1700000000123").unwrap();
+        assert_eq!(r.ts, Some(1_700_000_000_123));
     }
 
     #[test]

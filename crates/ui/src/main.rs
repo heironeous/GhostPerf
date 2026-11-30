@@ -2,12 +2,16 @@
 // process should show (same reasoning as agent/tray — see crates/logging).
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod agent_link;
 mod app;
+mod chart_data;
 mod data;
 mod export;
 mod format;
 mod icon;
+mod live;
 mod process_agg;
+mod startup;
 mod temps;
 mod views;
 
@@ -24,6 +28,8 @@ fn main() -> eframe::Result {
     )
     .unwrap_or_default();
     let db_path = config.resolved_db_path();
+    let startup = startup::parse_args(std::env::args().skip(1));
+    log::info!("opening on {startup:?}");
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -38,7 +44,8 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             icon::apply(cc);
-            Ok(Box::new(app::GhostPerfApp::new(db_path)))
+            let link = agent_link::AgentLink::start(cc.egui_ctx.clone());
+            Ok(Box::new(app::GhostPerfApp::new(link, db_path, startup)))
         }),
     )
 }

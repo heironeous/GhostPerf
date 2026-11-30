@@ -8,6 +8,7 @@ mod app;
 mod commands;
 mod live_reply;
 mod native_window;
+mod poller;
 
 use global_hotkey::hotkey::HotKey;
 use global_hotkey::GlobalHotKeyManager;
@@ -56,6 +57,7 @@ fn main() -> eframe::Result {
         Box::new(move |cc| {
             let window = native_window::NativeWindow::new(cc);
             let commands = commands::listen(cc.egui_ctx.clone());
+            let poller = poller::Poller::start(cc.egui_ctx.clone(), app::refresh_interval(&config));
             Ok(Box::new(app::OverlayApp::new(
                 config,
                 config_path,
@@ -63,6 +65,7 @@ fn main() -> eframe::Result {
                 hotkey.map(|hk| hk.id()),
                 window,
                 commands,
+                poller,
             )))
         }),
     )

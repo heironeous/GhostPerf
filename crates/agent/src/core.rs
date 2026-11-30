@@ -3,7 +3,7 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use storage::{MetricSample, NewEvent, Store};
+use storage::{MetricSample, NewEvent, PendingData, Store};
 
 use crate::eventlog;
 use crate::live::LiveSettings;
@@ -21,6 +21,15 @@ pub enum CoreMsg {
     },
     Status {
         reply: Sender<StatusSnapshot>,
+    },
+    /// The recording session's samples and events not yet flushed to the
+    /// database (the `tail` command, Phase 7's live view). Only samples newer
+    /// than `since_ts` are included, so a client polling every second gets
+    /// one or two instead of the whole buffer each time. Events are always
+    /// all included: there are few, and they aren't in `ts` order.
+    Tail {
+        since_ts: i64,
+        reply: Sender<PendingData>,
     },
     /// Apply a freshly loaded `agent.toml` while running (the `reload`
     /// command, sent by the UI after saving its settings). Replies with the
@@ -122,6 +131,14 @@ pub fn run(
                     samples_buffered: buffer.len(),
                 };
                 let _ = reply.send(snapshot);
+            }
+            Ok(CoreMsg::Tail { since_ts, reply }) => {
+                let _ = reply.send(pending_data(
+                    current_session.map(|(id, _)| id),
+                    &buffer,
+                    &events_buffer,
+                    since_ts,
+                ));
             }
             Ok(CoreMsg::Reload {
                 config: new_config,
@@ -314,6 +331,22 @@ fn flush(
             log::error!("failed to flush events batch: {e}");
         }
         events_buffer.clear();
+    }
+}
+
+/// The `tail` reply: copies of what's buffered, so the next flush is
+/// unaffected. The buffers only hold anything while a session records, and
+/// are emptied when it ends, so nothing from a previous session can leak in.
+fn pending_data(
+    session_id: Option<i64>,
+    buffer: &[MetricSample],
+    events_buffer: &[NewEvent],
+    since_ts: i64,
+) -> PendingData {
+    PendingData {
+        session_id,
+        samples: buffer.iter().filter(|s| s.ts > since_ts).cloned().collect(),
+        events: events_buffer.to_vec(),
     }
 }
 
@@ -592,6 +625,62 @@ mod tests {
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", db_path.display()));
         }
+    }
+
+    /// `tail` (Phase 7): what's buffered and not yet on disk, newer than the
+    /// client's `since_ts`, and nothing at all once the session has ended.
+    #[test]
+    fn tail_returns_only_unflushed_data_of_the_recording_session() {
+        let db_path = temp_db("tail");
+        let store = Store::open(&db_path).unwrap();
+        let config = AgentConfig {
+            flush_batch_size: 3,
+            flush_interval_ms: 60_000,
+            eventlog_correlation: false,
+            ..AgentConfig::default()
+        };
+        let (tx, rx) = channel();
+        let flag = Arc::new(AtomicBool::new(false));
+        let core = std::thread::spawn(move || run_core(store, rx, config, flag));
+        let tail = |since_ts| {
+            let (reply, reply_rx) = channel();
+            tx.send(CoreMsg::Tail { since_ts, reply }).unwrap();
+            reply_rx.recv().unwrap()
+        };
+
+        assert_eq!(tail(0), PendingData::default(), "nothing recording");
+
+        let (reply, reply_rx) = channel();
+        tx.send(CoreMsg::Start { label: None, reply }).unwrap();
+        let session_id = reply_rx.recv().unwrap().unwrap();
+        // 3 samples flush as a batch; the next 2 stay buffered.
+        for ts in 1..=5 {
+            tx.send(CoreMsg::Sample(sample(ts))).unwrap();
+        }
+        tx.send(CoreMsg::Event {
+            ts: 4,
+            kind: "stall".into(),
+            value: 60.0,
+            detail: None,
+        })
+        .unwrap();
+
+        let pending = tail(0);
+        assert_eq!(pending.session_id, Some(session_id));
+        let ts: Vec<i64> = pending.samples.iter().map(|s| s.ts).collect();
+        assert_eq!(ts, [4, 5]);
+        assert_eq!(pending.events.len(), 1);
+        let ts: Vec<i64> = tail(4).samples.iter().map(|s| s.ts).collect();
+        assert_eq!(ts, [5], "only samples after since_ts");
+
+        let (reply, reply_rx) = channel();
+        tx.send(CoreMsg::Stop { reply }).unwrap();
+        reply_rx.recv().unwrap().unwrap();
+        assert_eq!(tail(0), PendingData::default(), "flushed by stop");
+
+        tx.send(CoreMsg::Shutdown).unwrap();
+        core.join().unwrap();
+        remove_db(&db_path);
     }
 
     #[test]

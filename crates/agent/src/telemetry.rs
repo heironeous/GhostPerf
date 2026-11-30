@@ -15,7 +15,8 @@
 //! `sampling_loop::run`'s active condition alongside the recording flag.
 
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use storage::{MetricSample, SensorKind};
 
@@ -39,7 +40,7 @@ pub struct LiveSnapshot {
 }
 
 impl LiveSnapshot {
-    fn from_sample(sample: &MetricSample) -> Self {
+    pub fn from_sample(sample: &MetricSample) -> Self {
         Self {
             ts: sample.ts,
             cpu_pct: sample.cpu_pct,
@@ -54,6 +55,8 @@ impl LiveSnapshot {
 
 pub struct Telemetry {
     latest: Mutex<Option<LiveSnapshot>>,
+    /// Woken on every publish, for [`Telemetry::wait_newer`].
+    published: Condvar,
     last_poll_ms: AtomicI64,
 }
 
@@ -61,6 +64,7 @@ impl Telemetry {
     pub fn new() -> Self {
         Self {
             latest: Mutex::new(None),
+            published: Condvar::new(),
             // Far in the past, not 0: `wants_samples` compares against
             // `now_millis() - last_poll_ms`, and millis-since-epoch minus 0
             // is already huge, but this is explicit about the intent (no
@@ -70,10 +74,12 @@ impl Telemetry {
     }
 
     /// Called by the sampler thread every tick, whether or not a session is
-    /// recording.
-    pub fn publish(&self, sample: &MetricSample) {
-        *self.latest.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some(LiveSnapshot::from_sample(sample));
+    /// recording, after the sample has been handed to the core thread: a
+    /// client woken by this that then asks for `tail` finds the sample there
+    /// (the core handles its messages in order).
+    pub fn publish(&self, snapshot: LiveSnapshot) {
+        *self.latest.lock().unwrap_or_else(|e| e.into_inner()) = Some(snapshot);
+        self.published.notify_all();
     }
 
     /// Called by the sampler thread while it's idle: drops the latest
@@ -94,6 +100,37 @@ impl Telemetry {
         *self.latest.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Like [`Telemetry::poll`], but first waits up to `max_wait` for a
+    /// snapshot newer than `after_ts`, and returns as soon as one is
+    /// published. What keeps the overlay and the UI's live view in step:
+    /// each waits here for the next sample rather than polling on its own
+    /// timer, so both are answered within a millisecond of each other.
+    /// After `max_wait` it returns whatever is there (possibly not newer).
+    pub fn wait_newer(
+        &self,
+        now_ms: i64,
+        after_ts: i64,
+        max_wait: Duration,
+    ) -> Option<LiveSnapshot> {
+        self.last_poll_ms.store(now_ms, Ordering::Relaxed);
+        let deadline = Instant::now() + max_wait;
+        let mut latest = self.latest.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if latest.is_some_and(|s| s.ts > after_ts) {
+                return *latest;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return *latest;
+            }
+            latest = self
+                .published
+                .wait_timeout(latest, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+    }
+
     /// Whether a `live` poll happened recently enough that the sampler
     /// should keep ticking even with no session recording.
     pub fn wants_samples(&self, now_ms: i64) -> bool {
@@ -110,6 +147,10 @@ impl Default for Telemetry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn snap(ts: i64, cpu_pct: f32) -> LiveSnapshot {
+        LiveSnapshot::from_sample(&sample(ts, cpu_pct))
+    }
 
     fn sample(ts: i64, cpu_pct: f32) -> MetricSample {
         MetricSample {
@@ -141,25 +182,67 @@ mod tests {
     #[test]
     fn poll_returns_the_latest_published_sample() {
         let t = Telemetry::new();
-        t.publish(&sample(1000, 12.5));
-        let snap = t.poll(1000).unwrap();
-        assert_eq!(snap.ts, 1000);
-        assert_eq!(snap.cpu_pct, 12.5);
-        assert_eq!(snap.gpu_pct, Some(10.0));
-        assert!(snap.mem_used_pct.unwrap() > 0.0);
+        t.publish(snap(1000, 12.5));
+        let s = t.poll(1000).unwrap();
+        assert_eq!(s.ts, 1000);
+        assert_eq!(s.cpu_pct, 12.5);
+        assert_eq!(s.gpu_pct, Some(10.0));
+        assert!(s.mem_used_pct.unwrap() > 0.0);
 
-        t.publish(&sample(2000, 90.0));
+        t.publish(snap(2000, 90.0));
         assert_eq!(t.poll(2000).unwrap().cpu_pct, 90.0);
     }
 
     #[test]
     fn an_idle_sampler_leaves_no_reading_to_serve() {
         let t = Telemetry::new();
-        t.publish(&sample(1000, 12.5));
+        t.publish(snap(1000, 12.5));
         t.sampler_idle();
         assert_eq!(t.poll(40_000), None);
-        t.publish(&sample(41_000, 30.0));
+        t.publish(snap(41_000, 30.0));
         assert_eq!(t.poll(41_000).unwrap().cpu_pct, 30.0);
+    }
+
+    #[test]
+    fn wait_newer_returns_when_the_next_sample_is_published() {
+        let t = std::sync::Arc::new(Telemetry::new());
+        t.publish(snap(1000, 1.0));
+        // Already newer: no wait.
+        let begin = Instant::now();
+        assert_eq!(
+            t.wait_newer(0, 999, Duration::from_secs(5)).unwrap().ts,
+            1000
+        );
+        assert!(begin.elapsed() < Duration::from_secs(1));
+
+        let publisher = {
+            let t = t.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                t.publish(snap(2000, 2.0));
+            })
+        };
+        let begin = Instant::now();
+        let s = t.wait_newer(0, 1000, Duration::from_secs(5)).unwrap();
+        assert_eq!(s.ts, 2000);
+        assert!(
+            begin.elapsed() < Duration::from_secs(1),
+            "woken by the publish"
+        );
+        publisher.join().unwrap();
+    }
+
+    #[test]
+    fn wait_newer_gives_up_after_max_wait_and_refreshes_the_lease() {
+        let t = Telemetry::new();
+        t.publish(snap(1000, 1.0));
+        let s = t.wait_newer(5000, 1000, Duration::from_millis(20));
+        assert_eq!(s.unwrap().ts, 1000, "the old one, not newer");
+        assert!(t.wants_samples(5000));
+        assert_eq!(
+            Telemetry::new().wait_newer(0, 0, Duration::from_millis(1)),
+            None
+        );
     }
 
     #[test]
