@@ -13,7 +13,7 @@
 //! they only appear when the last status said the agent is answering.
 
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use agent_config::AgentStatus;
 use storage::PendingData;
@@ -25,8 +25,9 @@ struct Shared {
     /// `(session_id, newest ts the view has)` of the session to fetch
     /// `tail` for, set by the view every frame.
     watch: Option<(i64, i64)>,
-    /// The latest `tail` for the watched session, until the view takes it.
-    tail: Option<PendingData>,
+    /// The latest `tail` for the watched session, until the view takes it,
+    /// with when it was requested.
+    tail: Option<(Instant, PendingData)>,
 }
 
 pub struct AgentLink {
@@ -80,12 +81,13 @@ impl AgentLink {
         shared.watch = session;
     }
 
-    /// The `tail` fetched since the last call, if it's for `session_id`.
-    /// Taken, so each one is merged once.
-    pub fn take_tail(&self, session_id: i64) -> Option<PendingData> {
+    /// The `tail` fetched since the last call, if it's for `session_id`,
+    /// with when it was requested: it shows the agent's buffer as of some
+    /// moment after that. Taken, so each one is merged once.
+    pub fn take_tail(&self, session_id: i64) -> Option<(Instant, PendingData)> {
         let mut shared = self.lock();
         match &shared.tail {
-            Some(t) if t.session_id == Some(session_id) => shared.tail.take(),
+            Some((_, t)) if t.session_id == Some(session_id) => shared.tail.take(),
             _ => None,
         }
     }
@@ -106,7 +108,8 @@ fn poll_loop(shared: Weak<Mutex<Shared>>, ctx: egui::Context, interval: Duration
         let status = port.and_then(AgentStatus::query);
         let tail = match (port, watch, status) {
             (Some(port), Some((id, since)), Some(s)) if s.session_id == Some(id) => {
-                fetch_tail(port, since)
+                let requested = Instant::now();
+                fetch_tail(port, since).map(|t| (requested, t))
             }
             _ => None,
         };
@@ -117,11 +120,11 @@ fn poll_loop(shared: Weak<Mutex<Shared>>, ctx: egui::Context, interval: Duration
         let mut s = strong.lock().unwrap_or_else(|e| e.into_inner());
         let mut changed = s.status != status;
         s.status = status;
-        if let Some(tail) = tail {
+        if let Some((requested, tail)) = tail {
             // Dropped if the view moved on to another session meanwhile.
             if s.watch.map(|(id, _)| id) == tail.session_id {
                 changed |= !tail.samples.is_empty() || !tail.events.is_empty();
-                s.tail = Some(tail);
+                s.tail = Some((requested, tail));
             }
         }
         let watching = s.watch.is_some();
@@ -182,18 +185,24 @@ mod tests {
             shared: Arc::new(Mutex::new(Shared::default())),
         };
         link.watch(Some((4, 0)));
-        link.lock().tail = Some(PendingData {
-            session_id: Some(4),
-            ..PendingData::default()
-        });
+        link.lock().tail = Some((
+            Instant::now(),
+            PendingData {
+                session_id: Some(4),
+                ..PendingData::default()
+            },
+        ));
         assert!(link.take_tail(5).is_none());
         assert!(link.take_tail(4).is_some());
         assert!(link.take_tail(4).is_none(), "taken");
         // Switching sessions drops a tail fetched for the old one.
-        link.lock().tail = Some(PendingData {
-            session_id: Some(4),
-            ..PendingData::default()
-        });
+        link.lock().tail = Some((
+            Instant::now(),
+            PendingData {
+                session_id: Some(4),
+                ..PendingData::default()
+            },
+        ));
         link.watch(Some((9, 0)));
         assert!(link.take_tail(4).is_none());
     }

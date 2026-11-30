@@ -1,8 +1,13 @@
-use egui_extras::{Column, TableBuilder};
+use std::time::Instant;
 
+use egui_extras::{Column, TableBuilder};
+use storage::{PendingData, SessionSummary};
+
+use crate::agent_link::AgentLink;
 use crate::app::Action;
 use crate::data::{Db, SessionRow};
 use crate::format::{format_celsius, format_datetime, format_duration};
+use crate::live;
 
 /// How often the list checks whether the agent has written to the
 /// database. egui only repaints on input, so without a scheduled repaint the
@@ -20,6 +25,14 @@ pub struct SessionsView {
     renaming: Option<(i64, String)>,
     /// Session id awaiting a second click to actually delete.
     delete_confirm: Option<i64>,
+    /// When `rows` were last read from the database.
+    refreshed_at: Instant,
+    /// The recording session's unflushed data (Phase 7), added to its row's
+    /// figures so they move every second rather than every flush. Only kept
+    /// from a `tail` requested after `refreshed_at`: an older one can hold
+    /// samples and events that the refresh already read from disk, which
+    /// would then count twice. Cleared on every refresh for the same reason.
+    pending: Option<PendingData>,
 }
 
 impl SessionsView {
@@ -36,6 +49,8 @@ impl SessionsView {
             load_error: None,
             renaming: None,
             delete_confirm: None,
+            refreshed_at: Instant::now(),
+            pending: None,
         }
     }
 
@@ -43,6 +58,8 @@ impl SessionsView {
         // Read before listing: a commit landing between the two then shows
         // up as a change on the next check, rather than being missed.
         self.seen_version = db.data_version().ok();
+        self.refreshed_at = Instant::now();
+        self.pending = None;
         match db.list_session_rows() {
             Ok(rows) => {
                 self.rows = rows;
@@ -52,15 +69,37 @@ impl SessionsView {
         }
     }
 
-    pub fn ui(&mut self, ui: &mut egui::Ui, db: &Db) -> Option<Action> {
+    pub fn ui(&mut self, ui: &mut egui::Ui, db: &Db, link: &AgentLink) -> Option<Action> {
         // The agent writes a session row when recording starts, its samples
         // at every flush (10 s by default), and its end on stop; each of
         // those changes the version. Checking it is a single PRAGMA, so the
         // list (one summary query per session) is only reloaded on a change.
+        // The repaint also keeps a recording session's duration ticking.
         ui.ctx().request_repaint_after(CHANGE_POLL);
         if db.data_version().ok() != self.seen_version {
             self.refresh(db);
         }
+
+        // The recording session, if the agent says one is and it's listed:
+        // fetch what it hasn't flushed yet, newer than what's on disk.
+        let recording = link
+            .status()
+            .filter(|s| s.recording)
+            .and_then(|s| s.session_id)
+            .and_then(|id| self.rows.iter().find(|r| r.session.id == id))
+            .map(|r| (r.session.id, r.summary.last_sample_ts.unwrap_or(i64::MIN)));
+        link.watch(recording);
+        match recording {
+            Some((id, _)) => {
+                if let Some((requested, tail)) = link.take_tail(id) {
+                    if requested >= self.refreshed_at {
+                        self.pending = Some(tail);
+                    }
+                }
+            }
+            None => self.pending = None,
+        }
+        let recording_id = recording.map(|(id, _)| id);
 
         if let Some(err) = &self.load_error {
             ui.colored_label(egui::Color32::RED, err);
@@ -109,15 +148,33 @@ impl SessionsView {
             .body(|mut body| {
                 for row in &self.rows {
                     let id = row.session.id;
+                    let is_recording = recording_id == Some(id);
+                    let merged: Option<SessionSummary> = self
+                        .pending
+                        .as_ref()
+                        .filter(|_| is_recording)
+                        .map(|p| live::with_pending(&row.summary, &p.samples, &p.events));
+                    let summary = merged.as_ref().unwrap_or(&row.summary);
                     body.row(22.0, |mut tr| {
                         tr.col(|ui| {
                             ui.label(format_datetime(row.session.started_at));
                         });
                         tr.col(|ui| {
-                            ui.label(format_duration(
-                                row.session.started_at,
-                                row.session.ended_at,
-                            ));
+                            if is_recording {
+                                // One line: table cells stack top-down.
+                                ui.horizontal(|ui| {
+                                    ui.label(format_duration(
+                                        row.session.started_at,
+                                        Some(live::now_millis()),
+                                    ));
+                                    ui.colored_label(egui::Color32::RED, "● recording");
+                                });
+                            } else {
+                                ui.label(format_duration(
+                                    row.session.started_at,
+                                    row.session.ended_at,
+                                ));
+                            }
                         });
                         tr.col(|ui| {
                             if let Some((editing_id, text)) = &mut self.renaming {
@@ -141,22 +198,21 @@ impl SessionsView {
                         });
                         tr.col(|ui| {
                             ui.label(
-                                row.summary
+                                summary
                                     .avg_cpu_pct
                                     .map_or_else(|| "—".into(), |v| format!("{v:.1}%")),
                             );
                         });
                         tr.col(|ui| {
                             ui.label(
-                                row.summary
+                                summary
                                     .peak_cpu_pct
                                     .map_or_else(|| "—".into(), |v| format!("{v:.1}%")),
                             );
                         });
                         tr.col(|ui| {
                             ui.label(
-                                match (row.summary.peak_mem_used_mb, row.summary.peak_mem_used_pct)
-                                {
+                                match (summary.peak_mem_used_mb, summary.peak_mem_used_pct) {
                                     (Some(mb), Some(pct)) => format!("{mb:.0} MB ({pct:.0}%)"),
                                     (Some(mb), None) => format!("{mb:.0} MB"),
                                     (None, _) => "—".into(),
@@ -164,10 +220,10 @@ impl SessionsView {
                             );
                         });
                         tr.col(|ui| {
-                            ui.label(format_peak_temps(&row.summary.peak_temps));
+                            ui.label(format_peak_temps(&summary.peak_temps));
                         });
                         tr.col(|ui| {
-                            let total: i64 = row.summary.event_counts.iter().map(|(_, c)| c).sum();
+                            let total: i64 = summary.event_counts.iter().map(|(_, c)| c).sum();
                             ui.label(total.to_string());
                         });
                         tr.col(|ui| {

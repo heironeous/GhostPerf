@@ -246,11 +246,10 @@ impl eframe::App for GhostPerfApp {
             let link = &self.link;
             let action = egui::ScrollArea::vertical()
                 .show(ui, |ui| match &mut self.view {
-                    View::Sessions(v) => {
-                        link.watch(None);
-                        v.ui(ui, db)
-                    }
-                    // Watches its own session while it's live.
+                    // These two watch the recording session themselves:
+                    // the list for its row's figures, the detail view while
+                    // it shows a live session.
+                    View::Sessions(v) => v.ui(ui, db, link),
                     View::Detail(v) => v.ui(ui, db, link),
                     View::Settings(v) => {
                         link.watch(None);

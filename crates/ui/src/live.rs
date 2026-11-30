@@ -16,7 +16,7 @@
 //! good. `AgentLink` fetches `tail` in the background and the view reads the
 //! database when it picks the result up, which keeps that order.
 
-use storage::{Event, MetricSample, NewEvent};
+use storage::{Event, MetricSample, NewEvent, SessionSummary};
 
 /// Now, in the epoch milliseconds every `ts` is stored in: for the running
 /// duration of a session that hasn't ended.
@@ -82,6 +82,64 @@ pub fn pending_events(session_id: i64, buffered: &[NewEvent], persisted: &[Event
             detail: b.detail.clone(),
         })
         .collect()
+}
+
+/// A recording session's list summary (computed in SQL from what's on
+/// disk) with the agent's unflushed samples and events added, so the live
+/// session list's figures move every second rather than every flush.
+/// Samples not newer than `summary.last_sample_ts` are already counted and
+/// skipped; the caller makes sure `events` aren't on disk yet (see
+/// `SessionsView`).
+pub fn with_pending(
+    summary: &SessionSummary,
+    samples: &[MetricSample],
+    events: &[NewEvent],
+) -> SessionSummary {
+    let mut out = summary.clone();
+    let new: Vec<&MetricSample> = samples
+        .iter()
+        .filter(|s| summary.last_sample_ts.is_none_or(|last| s.ts > last))
+        .collect();
+    if !new.is_empty() {
+        let n_old = summary.sample_count as f64;
+        let n_new = new.len() as f64;
+        let sum_new: f64 = new.iter().map(|s| s.cpu_pct as f64).sum();
+        out.avg_cpu_pct =
+            Some((summary.avg_cpu_pct.unwrap_or(0.0) * n_old + sum_new) / (n_old + n_new));
+        out.sample_count += new.len() as i64;
+        out.last_sample_ts = new.iter().map(|s| s.ts).max();
+        for s in &new {
+            out.peak_cpu_pct = max_opt(out.peak_cpu_pct, Some(s.cpu_pct as f64));
+            out.peak_mem_used_mb = max_opt(out.peak_mem_used_mb, Some(s.mem_used_mb as f64));
+            out.peak_mem_used_pct = max_opt(out.peak_mem_used_pct, s.mem_used_pct().map(f64::from));
+            for t in &s.temps {
+                match out.peak_temps.iter_mut().find(|(kind, _)| *kind == t.kind) {
+                    Some((_, peak)) => *peak = peak.max(t.celsius as f64),
+                    None => out.peak_temps.push((t.kind, t.celsius as f64)),
+                }
+            }
+        }
+        // Hottest first, as the SQL orders them.
+        out.peak_temps.sort_by(|a, b| b.1.total_cmp(&a.1));
+    }
+    for e in events {
+        match out
+            .event_counts
+            .iter_mut()
+            .find(|(kind, _)| *kind == e.kind)
+        {
+            Some((_, count)) => *count += 1,
+            None => out.event_counts.push((e.kind.clone(), 1)),
+        }
+    }
+    out
+}
+
+fn max_opt(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    }
 }
 
 fn same_event(p: &Event, b: &NewEvent) -> bool {
@@ -169,6 +227,92 @@ mod tests {
         assert!(!bounds_moved(set, (700.0 + 1e-7, 1000.0)), "float noise");
         assert!(bounds_moved(set, (650.0, 950.0)), "panned");
         assert!(bounds_moved(set, (800.0, 900.0)), "zoomed");
+    }
+
+    #[test]
+    fn a_summary_with_pending_data_counts_each_sample_once() {
+        use storage::{SensorKind, TempReading};
+        let summary = SessionSummary {
+            sample_count: 2,
+            avg_cpu_pct: Some(10.0),
+            peak_cpu_pct: Some(15.0),
+            peak_mem_used_mb: Some(1000.0),
+            peak_mem_used_pct: Some(25.0),
+            event_counts: vec![("stall".into(), 1)],
+            peak_temps: vec![(SensorKind::Gpu, 50.0)],
+            last_sample_ts: Some(2),
+        };
+        let mut hot = sample(3);
+        hot.cpu_pct = 40.0;
+        hot.mem_used_mb = 2000.0;
+        hot.mem_available_mb = 2000.0;
+        hot.temps = vec![
+            TempReading {
+                sensor: "GPU".into(),
+                kind: SensorKind::Gpu,
+                celsius: 61.0,
+            },
+            TempReading {
+                sensor: "ACPI".into(),
+                kind: SensorKind::Board,
+                celsius: 28.0,
+            },
+        ];
+        let mut already_counted = sample(2);
+        already_counted.cpu_pct = 99.0;
+        let events = [NewEvent {
+            ts: 3,
+            kind: "cpu_spike".into(),
+            value: 40.0,
+            detail: None,
+        }];
+
+        let merged = with_pending(&summary, &[already_counted, hot], &events);
+        assert_eq!(merged.sample_count, 3);
+        assert_eq!(merged.last_sample_ts, Some(3));
+        assert_eq!(merged.avg_cpu_pct, Some(20.0)); // (10 + 10 + 40) / 3
+        assert_eq!(
+            merged.peak_cpu_pct,
+            Some(40.0),
+            "sample 2 was already counted"
+        );
+        assert_eq!(merged.peak_mem_used_mb, Some(2000.0));
+        assert_eq!(merged.peak_mem_used_pct, Some(50.0));
+        assert_eq!(
+            merged.peak_temps,
+            vec![(SensorKind::Gpu, 61.0), (SensorKind::Board, 28.0)]
+        );
+        let mut counts = merged.event_counts.clone();
+        counts.sort();
+        assert_eq!(
+            counts,
+            vec![("cpu_spike".to_string(), 1), ("stall".to_string(), 1)]
+        );
+        // Nothing pending: unchanged.
+        assert_eq!(
+            with_pending(&summary, &[], &[]).sample_count,
+            summary.sample_count
+        );
+    }
+
+    #[test]
+    fn a_summary_with_no_samples_on_disk_yet_takes_the_pending_ones() {
+        let empty = SessionSummary {
+            sample_count: 0,
+            avg_cpu_pct: None,
+            peak_cpu_pct: None,
+            peak_mem_used_mb: None,
+            peak_mem_used_pct: None,
+            event_counts: Vec::new(),
+            peak_temps: Vec::new(),
+            last_sample_ts: None,
+        };
+        let mut s = sample(1);
+        s.cpu_pct = 8.0;
+        let merged = with_pending(&empty, &[s], &[]);
+        assert_eq!(merged.sample_count, 1);
+        assert_eq!(merged.avg_cpu_pct, Some(8.0));
+        assert_eq!(merged.peak_mem_used_pct, None, "no memory figures");
     }
 
     #[test]

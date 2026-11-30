@@ -39,6 +39,11 @@ pub struct SessionSummary {
     /// hottest kind first. Empty for a session with no temperature readings
     /// (no readable sensor, or recorded before temperatures existed).
     pub peak_temps: Vec<(SensorKind, f64)>,
+    /// `ts` of the newest sample on disk. For a recording session, where the
+    /// agent's unflushed samples (its `tail`) pick up: the live session list
+    /// (Phase 7) adds those newer than this to the summary.
+    #[serde(default)]
+    pub last_sample_ts: Option<i64>,
 }
 
 /// What a temperature sensor measures, for grouping (the overlay's one
@@ -618,22 +623,29 @@ impl Store {
     pub fn session_summary(&self, session_id: i64) -> Result<SessionSummary> {
         // The percentage mirrors `MetricSample::mem_used_pct`; NULLIF turns a
         // zero total into NULL (ignored by MAX) instead of a division by zero.
-        let (sample_count, avg_cpu_pct, peak_cpu_pct, peak_mem_used_mb, peak_mem_used_pct) =
-            self.conn.query_row(
-                "SELECT COUNT(*), AVG(cpu_pct), MAX(cpu_pct), MAX(mem_used_mb), \
-                 MAX(mem_used_mb * 100.0 / NULLIF(mem_used_mb + mem_available_mb, 0)) \
-                 FROM metrics WHERE session_id = ?1",
-                params![session_id],
-                |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, Option<f64>>(1)?,
-                        row.get::<_, Option<f64>>(2)?,
-                        row.get::<_, Option<f64>>(3)?,
-                        row.get::<_, Option<f64>>(4)?,
-                    ))
-                },
-            )?;
+        let (
+            sample_count,
+            avg_cpu_pct,
+            peak_cpu_pct,
+            peak_mem_used_mb,
+            peak_mem_used_pct,
+            last_sample_ts,
+        ) = self.conn.query_row(
+            "SELECT COUNT(*), AVG(cpu_pct), MAX(cpu_pct), MAX(mem_used_mb), \
+             MAX(mem_used_mb * 100.0 / NULLIF(mem_used_mb + mem_available_mb, 0)), MAX(ts) \
+             FROM metrics WHERE session_id = ?1",
+            params![session_id],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, Option<f64>>(1)?,
+                    row.get::<_, Option<f64>>(2)?,
+                    row.get::<_, Option<f64>>(3)?,
+                    row.get::<_, Option<f64>>(4)?,
+                    row.get::<_, Option<i64>>(5)?,
+                ))
+            },
+        )?;
 
         let mut stmt = self
             .conn
@@ -670,6 +682,7 @@ impl Store {
             peak_mem_used_pct,
             event_counts,
             peak_temps,
+            last_sample_ts,
         })
     }
 
@@ -962,6 +975,7 @@ mod tests {
 
         let summary = store.session_summary(id).unwrap();
         assert_eq!(summary.sample_count, 2);
+        assert_eq!(summary.last_sample_ts, Some(1002));
         assert_eq!(summary.avg_cpu_pct, Some(50.0));
         assert_eq!(summary.peak_cpu_pct, Some(90.0));
         assert_eq!(summary.peak_mem_used_mb, Some(300.0));
@@ -983,6 +997,7 @@ mod tests {
         let id = store.start_session(1000, None, None).unwrap();
         let summary = store.session_summary(id).unwrap();
         assert_eq!(summary.sample_count, 0);
+        assert_eq!(summary.last_sample_ts, None);
         assert_eq!(summary.avg_cpu_pct, None);
         assert_eq!(summary.peak_cpu_pct, None);
         assert_eq!(summary.peak_mem_used_mb, None);

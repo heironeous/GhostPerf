@@ -340,7 +340,7 @@ impl DetailView {
         let id = self.session.id;
         let last_ts = self.metrics.last().map(|m| m.ts);
         link.watch(Some((id, last_ts.unwrap_or(i64::MIN))));
-        let tail = link.take_tail(id);
+        let tail = link.take_tail(id).map(|(_, tail)| tail);
         let since_poll = feed.last_poll.elapsed();
         if tail.is_some() || since_poll >= LIVE_DB_POLL {
             if let Err(e) = self.poll_live(db, tail) {
