@@ -4,6 +4,7 @@
 
 mod agent_link;
 mod app;
+mod chart_data;
 mod data;
 mod export;
 mod format;

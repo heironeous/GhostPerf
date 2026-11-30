@@ -1,10 +1,11 @@
 use std::time::{Duration, Instant};
 
-use egui_plot::{HoverPosition, Legend, Line, Plot, PlotPoints, VLine};
+use egui_plot::{HoverPosition, Legend, Line, Plot, PlotPoint, VLine};
 use storage::{Event, MetricSample, NewEvent, PendingData, Session};
 
 use crate::agent_link::AgentLink;
 use crate::app::Action;
+use crate::chart_data::{first_visible, visible, ChartData};
 use crate::data::Db;
 use crate::export;
 use crate::format::{
@@ -12,13 +13,26 @@ use crate::format::{
     format_queue, format_rate,
 };
 use crate::live;
-use crate::process_agg::aggregate_processes;
-use crate::temps;
+use crate::process_agg::{aggregate_processes, ProcessAgg};
 
 /// How often a live view reads the database when no `tail` has come in
 /// (the agent isn't answering, or answers without new data). Cheap: two
 /// indexed queries for rows it doesn't have yet.
 const LIVE_DB_POLL: Duration = Duration::from_secs(1);
+
+/// At most how often a live session's per-process table is re-aggregated
+/// as samples arrive. It walks every process of every sample in the
+/// selection (or the whole session), which for a long recording is far
+/// more work than drawing the charts.
+const PROCESS_TABLE_REFRESH: Duration = Duration::from_secs(1);
+
+/// The per-process table's rows, and what they were computed from.
+struct ProcessTable {
+    sample_count: usize,
+    selection: Option<(f64, f64)>,
+    computed_at: Instant,
+    rows: Vec<ProcessAgg>,
+}
 
 /// What a view of a session that's still recording keeps between polls
 /// (Phase 7). Gone once the session has ended and its last data (including
@@ -229,10 +243,75 @@ fn event_color(kind: &str) -> egui::Color32 {
     }
 }
 
+/// The overview/selector strip under the charts: CPU over the whole session,
+/// where dragging selects a time range (`selection`, in seconds since the
+/// start) for the per-process table. A free function over the fields it
+/// changes, so `DetailView::charts` can call it while it still borrows the
+/// chart data for the points.
+fn overview(
+    ui: &mut egui::Ui,
+    session_id: i64,
+    points: &[PlotPoint],
+    selection: &mut Option<(f64, f64)>,
+    drag_start: &mut Option<f64>,
+) {
+    let response = Plot::new(("overview", session_id))
+        .height(OVERVIEW_HEIGHT)
+        .show_axes([true, true])
+        .show_grid([true, false])
+        .y_axis_min_width(Y_AXIS_WIDTH)
+        .y_axis_formatter(|_mark, _range| String::new())
+        .label_formatter(|pos| {
+            let x = match pos {
+                HoverPosition::NearDataPoint { position, .. }
+                | HoverPosition::Elsewhere { position } => position.x,
+            };
+            Some(format!("{x:.1} s"))
+        })
+        .allow_drag(false)
+        .allow_zoom(false)
+        .allow_scroll(false)
+        .allow_boxed_zoom(false)
+        .show(ui, |plot_ui| {
+            plot_ui.line(Line::new("CPU %", points));
+            if let Some((a, b)) = *selection {
+                plot_ui.vline(VLine::new("start", a).color(egui::Color32::YELLOW));
+                plot_ui.vline(VLine::new("end", b).color(egui::Color32::YELLOW));
+            }
+
+            let plot_response = plot_ui.response();
+            if plot_response.drag_started() {
+                *drag_start = plot_ui.pointer_coordinate().map(|p| p.x);
+            }
+            if plot_response.dragged() {
+                if let (Some(start), Some(cur)) = (*drag_start, plot_ui.pointer_coordinate()) {
+                    *selection = Some(if start <= cur.x {
+                        (start, cur.x)
+                    } else {
+                        (cur.x, start)
+                    });
+                }
+            }
+            if plot_response.drag_stopped() {
+                *drag_start = None;
+            }
+            if plot_response.double_clicked() {
+                *selection = None;
+            }
+        });
+    response
+        .response
+        .on_hover_text("Drag to select a time range");
+}
+
 pub struct DetailView {
     session: Session,
     metrics: Vec<MetricSample>,
     events: Vec<Event>,
+    /// The charts' points, extended along with `metrics`.
+    chart_data: ChartData,
+    /// Cached, see `process_table`.
+    process_table: Option<ProcessTable>,
     /// Brush-selected window, in seconds-since-session-start (the same unit
     /// used for the plots' x axis) — `None` means "whole session".
     selection: Option<(f64, f64)>,
@@ -286,10 +365,13 @@ impl DetailView {
             .join(format!("session-{id}.{default_ext}"))
             .display()
             .to_string();
+        let chart_data = ChartData::new(session.started_at, &metrics);
         Ok(Self {
             session,
             metrics,
             events,
+            chart_data,
+            process_table: None,
             selection: None,
             drag_start: None,
             label_edit,
@@ -374,8 +456,9 @@ impl DetailView {
             Some(t) => (t.samples, Some(t.events)),
             None => (Vec::new(), None),
         };
-        self.metrics
-            .extend(live::merge_new_samples(last_ts, from_db, tail_samples));
+        let new_samples = live::merge_new_samples(last_ts, from_db, tail_samples);
+        self.chart_data.append(&new_samples);
+        self.metrics.extend(new_samples);
         if let Some(max_id) = new_events.iter().map(|e| e.id).max() {
             feed.last_event_id = max_id;
             self.events.extend(new_events);
@@ -538,22 +621,34 @@ impl DetailView {
 
     fn charts(&mut self, ui: &mut egui::Ui) {
         // Follow mode (Phase 7): every chart is pinned to the trailing
-        // window, and given only the samples in it (plus one before, so the
-        // line enters from the left edge) so the y axis fits what's shown.
+        // window, and given only the points in it (see `first_visible`) so
+        // the y axis fits what's shown.
         let follow_x = self.follow_range();
         let set_x = follow_x.or(self.restore_x.take());
         let reset = std::mem::take(&mut self.reset_bounds);
+        let from_x = follow_x.map(|(lo, _)| lo);
 
-        let link_group = egui::Id::unique(("ghostperf-link", self.session.id));
-        let events: Vec<&Event> = self.all_events().collect();
-        let events = &events;
-        let seconds_of = |ts: i64| (ts - self.session.started_at) as f64 / 1000.0;
-        let first_shown = follow_x.map_or(0, |(lo, _)| {
-            self.metrics
-                .partition_point(|m| seconds_of(m.ts) < lo)
-                .saturating_sub(1)
-        });
-        let shown = &self.metrics[first_shown..];
+        let session_id = self.session.id;
+        let link_group = egui::Id::unique(("ghostperf-link", session_id));
+        // Field by field rather than `all_events()`, which would borrow all
+        // of `self` and rule out updating `selection` below.
+        let events: Vec<&Event> = self
+            .events
+            .iter()
+            .chain(self.live.iter().flat_map(|l| &l.pending_events))
+            .collect();
+        let data = &self.chart_data;
+        let x_of = |ts: i64| data.x_of(ts);
+
+        // Hover text for memory and CPU speed comes from arrays aligned with
+        // their points, so those are cut at the same index.
+        let mem_from = first_visible(&data.mem, from_x);
+        let (mem_points, mem_mb) = (&data.mem[mem_from..], &data.mem_mb[mem_from..]);
+        let perf_from = first_visible(&data.perf, from_x);
+        let (perf_points, perf_freq_mhz) =
+            (&data.perf[perf_from..], &data.perf_freq_mhz[perf_from..]);
+        let constant_sensors = data.temps.constant_sensors();
+
         // Set by `watch` below when a chart comes back from the user with a
         // different x range than following gave it.
         let moved: std::cell::Cell<Option<(f64, f64)>> = Default::default();
@@ -567,77 +662,19 @@ impl DetailView {
             }
         };
 
-        let cpu_points: PlotPoints = shown
-            .iter()
-            .map(|m| [seconds_of(m.ts), m.cpu_pct as f64])
-            .collect();
-        // Percent of total (same scale as CPU, and the same definition as the
-        // agent's `mem_spike` threshold, so its markers sit where this curve
-        // crosses it). Samples without memory figures are skipped, so the
-        // absolute (used, total) MB list is built from the same filtered
-        // sequence to keep hover indices aligned with plotted points.
-        let (mem_points, mem_mb): (Vec<[f64; 2]>, Vec<(f32, f32)>) = shown
-            .iter()
-            .filter_map(|m| {
-                let pct = m.mem_used_pct()?;
-                Some((
-                    [seconds_of(m.ts), pct as f64],
-                    (m.mem_used_mb, m.mem_total_mb()),
-                ))
-            })
-            .unzip();
-        let mem_points = PlotPoints::from(mem_points);
-        let disk_read_points: PlotPoints = shown
-            .iter()
-            .map(|m| [seconds_of(m.ts), m.disk_read_bps])
-            .collect();
-        let disk_write_points: PlotPoints = shown
-            .iter()
-            .map(|m| [seconds_of(m.ts), m.disk_write_bps])
-            .collect();
-        let net_rx_points: PlotPoints = shown
-            .iter()
-            .map(|m| [seconds_of(m.ts), m.net_rx_bps])
-            .collect();
-        let net_tx_points: PlotPoints = shown
-            .iter()
-            .map(|m| [seconds_of(m.ts), m.net_tx_bps])
-            .collect();
-        let disk_queue_points: Vec<[f64; 2]> = shown
-            .iter()
-            .filter_map(|m| Some([seconds_of(m.ts), m.disk_queue_len? as f64]))
-            .collect();
-        // Phase 8. The clocks are collected from the same filtered sequence
-        // as the performance points, so hover indices line up (as for memory).
-        let (perf_points, perf_freq_mhz): (Vec<[f64; 2]>, Vec<f32>) = shown
-            .iter()
-            .filter_map(|m| {
-                let p = m.cpu_perf?;
-                Some(([seconds_of(m.ts), p.perf_pct as f64], p.freq_mhz))
-            })
-            .unzip();
-        let limit_points: Vec<[f64; 2]> = shown
-            .iter()
-            .filter_map(|m| Some([seconds_of(m.ts), m.cpu_perf?.limit_pct as f64]))
-            .collect();
-        let temp_series = temps::series(shown, seconds_of);
-        let constant_sensors = temps::constant_sensors(&self.metrics);
-
         // Called last in every chart: its event markers, and while following
         // (or restoring the user's range) its x range.
         let add_events = |plot_ui: &mut egui_plot::PlotUi| {
             if let Some((lo, hi)) = set_x {
                 plot_ui.set_plot_bounds_x(lo..=hi);
             }
-            for e in events {
-                plot_ui.vline(
-                    VLine::new(e.kind.clone(), seconds_of(e.ts)).color(event_color(&e.kind)),
-                );
+            for e in &events {
+                plot_ui.vline(VLine::new(e.kind.clone(), x_of(e.ts)).color(event_color(&e.kind)));
             }
         };
         let event_kinds: Vec<String> = events.iter().map(|e| e.kind.clone()).collect();
 
-        // Everything the 4 stacked charts share. Scroll-wheel is left to the
+        // Everything the stacked charts share. Scroll-wheel is left to the
         // page's outer ScrollArea, not the individual plots: this whole view
         // can be taller than the window, and a plot capturing the wheel while
         // the user scrolls past it pans the plot into a nonsensical range
@@ -646,7 +683,7 @@ impl DetailView {
         // on charts" without the wheel.
         let chart = |id: &'static str, fmt: fn(f64) -> String| {
             let event_kinds = event_kinds.clone();
-            let plot = Plot::new((id, self.session.id));
+            let plot = Plot::new((id, session_id));
             let plot = if reset { plot.reset() } else { plot };
             plot.height(PLOT_HEIGHT)
                 .allow_scroll(false)
@@ -661,11 +698,11 @@ impl DetailView {
 
         titled(ui, "CPU", "Whole-machine CPU use", PLOT_HEIGHT, |ui| {
             watch(chart("cpu", format_pct).show(ui, |plot_ui| {
-                plot_ui.line(Line::new("CPU", cpu_points));
+                plot_ui.line(Line::new("CPU", visible(&data.cpu, from_x)));
                 add_events(plot_ui);
             }));
         });
-        if perf_points.is_empty() {
+        if data.perf.is_empty() {
             unavailable(
                 ui,
                 "CPU speed",
@@ -679,11 +716,11 @@ impl DetailView {
                 watch(
                     chart("cpu_perf", format_pct)
                         .label_formatter(move |pos| {
-                            perf_hover_label(pos, &perf_freq_mhz, &perf_kinds)
+                            perf_hover_label(pos, perf_freq_mhz, &perf_kinds)
                         })
                         .show(ui, |plot_ui| {
-                            plot_ui.line(Line::new(PERF_SERIES, PlotPoints::from(perf_points)));
-                            plot_ui.line(Line::new("Limit", PlotPoints::from(limit_points)));
+                            plot_ui.line(Line::new(PERF_SERIES, perf_points));
+                            plot_ui.line(Line::new("Limit", visible(&data.limit, from_x)));
                             add_events(plot_ui);
                         }),
                 );
@@ -698,7 +735,7 @@ impl DetailView {
             |ui| {
                 watch(
                     chart("mem", format_pct)
-                        .label_formatter(move |pos| mem_hover_label(pos, &mem_mb, &mem_kinds))
+                        .label_formatter(move |pos| mem_hover_label(pos, mem_mb, &mem_kinds))
                         .show(ui, |plot_ui| {
                             plot_ui.line(Line::new(MEM_SERIES, mem_points));
                             add_events(plot_ui);
@@ -713,8 +750,8 @@ impl DetailView {
             PLOT_HEIGHT,
             |ui| {
                 watch(chart("disk", format_rate).show(ui, |plot_ui| {
-                    plot_ui.line(Line::new("Disk read", disk_read_points));
-                    plot_ui.line(Line::new("Disk write", disk_write_points));
+                    plot_ui.line(Line::new("Disk read", visible(&data.disk_read, from_x)));
+                    plot_ui.line(Line::new("Disk write", visible(&data.disk_write, from_x)));
                     add_events(plot_ui);
                 }));
             },
@@ -722,11 +759,10 @@ impl DetailView {
         // Sessions recorded before the queue length existed (or on a machine
         // without the counter) have none, and an empty chart would only
         // look like a recording fault.
-        if !disk_queue_points.is_empty() {
-            let disk_queue_points = PlotPoints::from(disk_queue_points);
+        if !data.disk_queue.is_empty() {
             titled(ui, "Disk queue", DISK_QUEUE_HINT, PLOT_HEIGHT, |ui| {
                 watch(chart("disk_queue", format_queue).show(ui, |plot_ui| {
-                    plot_ui.line(Line::new("Disk queue", disk_queue_points));
+                    plot_ui.line(Line::new("Disk queue", visible(&data.disk_queue, from_x)));
                     add_events(plot_ui);
                 }));
             });
@@ -738,13 +774,13 @@ impl DetailView {
             PLOT_HEIGHT,
             |ui| {
                 watch(chart("net", format_rate).show(ui, |plot_ui| {
-                    plot_ui.line(Line::new("Net rx", net_rx_points));
-                    plot_ui.line(Line::new("Net tx", net_tx_points));
+                    plot_ui.line(Line::new("Net rx", visible(&data.net_rx, from_x)));
+                    plot_ui.line(Line::new("Net tx", visible(&data.net_tx, from_x)));
                     add_events(plot_ui);
                 }));
             },
         );
-        if temp_series.is_empty() {
+        if data.temps.lines.is_empty() {
             unavailable(
                 ui,
                 "Temperature",
@@ -755,8 +791,8 @@ impl DetailView {
         } else {
             titled(ui, "Temperature", TEMP_HINT, PLOT_HEIGHT, |ui| {
                 watch(chart("temp", format_celsius).show(ui, |plot_ui| {
-                    for (sensor, _, points) in temp_series {
-                        plot_ui.line(Line::new(sensor, PlotPoints::from(points)));
+                    for (sensor, _, points) in &data.temps.lines {
+                        plot_ui.line(Line::new(sensor.clone(), visible(points, from_x)));
                     }
                     add_events(plot_ui);
                 }));
@@ -781,7 +817,7 @@ impl DetailView {
 
         // Overview/selector strip: drag is reserved entirely for brush
         // selection (see `drag_start`/`selection`), so pan/zoom/box-zoom are
-        // all disabled here — the 4 charts above already provide those via
+        // all disabled here — the charts above already provide those via
         // their native egui_plot interactions.
         //
         // Deliberately *not* in `link_group`: it's the whole-session map you
@@ -789,77 +825,55 @@ impl DetailView {
         // the charts above are zoomed in (when it was linked, zooming the
         // charts zoomed it too, and you could then only select inside the
         // zoomed range). Its y-axis is shown but blank, at the same width as
-        // the charts', purely so its x positions line up with theirs.
-        let overview_points: PlotPoints = self
-            .metrics
-            .iter()
-            .map(|m| [seconds_of(m.ts), m.cpu_pct as f64])
-            .collect();
+        // the charts', purely so its x positions line up with theirs. It
+        // isn't pinned by follow mode either, so a live session's strip keeps
+        // growing with it.
         titled(
             ui,
             "Select",
             "CPU over the whole session. Drag here to select a time range for the \
              per-process table; double-click to clear it.",
             OVERVIEW_HEIGHT,
-            |ui| self.overview(ui, overview_points),
+            |ui| {
+                overview(
+                    ui,
+                    session_id,
+                    &data.cpu,
+                    &mut self.selection,
+                    &mut self.drag_start,
+                )
+            },
         );
     }
 
-    fn overview(&mut self, ui: &mut egui::Ui, overview_points: PlotPoints) {
-        let response = Plot::new(("overview", self.session.id))
-            .height(OVERVIEW_HEIGHT)
-            .show_axes([true, true])
-            .show_grid([true, false])
-            .y_axis_min_width(Y_AXIS_WIDTH)
-            .y_axis_formatter(|_mark, _range| String::new())
-            .label_formatter(|pos| {
-                let x = match pos {
-                    HoverPosition::NearDataPoint { position, .. }
-                    | HoverPosition::Elsewhere { position } => position.x,
-                };
-                Some(format!("{x:.1} s"))
-            })
-            .allow_drag(false)
-            .allow_zoom(false)
-            .allow_scroll(false)
-            .allow_boxed_zoom(false)
-            .show(ui, |plot_ui| {
-                plot_ui.line(Line::new("CPU %", overview_points));
-                if let Some((a, b)) = self.selection {
-                    plot_ui.vline(VLine::new("start", a).color(egui::Color32::YELLOW));
-                    plot_ui.vline(VLine::new("end", b).color(egui::Color32::YELLOW));
-                }
-
-                let plot_response = plot_ui.response();
-                if plot_response.drag_started() {
-                    self.drag_start = plot_ui.pointer_coordinate().map(|p| p.x);
-                }
-                if plot_response.dragged() {
-                    if let (Some(start), Some(cur)) =
-                        (self.drag_start, plot_ui.pointer_coordinate())
-                    {
-                        self.selection = Some(if start <= cur.x {
-                            (start, cur.x)
-                        } else {
-                            (cur.x, start)
-                        });
-                    }
-                }
-                if plot_response.drag_stopped() {
-                    self.drag_start = None;
-                }
-                if plot_response.double_clicked() {
-                    self.selection = None;
-                }
+    /// The per-process rows, re-aggregated only when something they depend
+    /// on changed: straight away for a new selection (the user is looking
+    /// for the result), at most every `PROCESS_TABLE_REFRESH` for new
+    /// samples (a live session gets one or more a second).
+    fn process_rows(&mut self) -> &[ProcessAgg] {
+        let stale = match &self.process_table {
+            None => true,
+            Some(t) => {
+                t.selection != self.selection
+                    || (t.sample_count != self.metrics.len()
+                        && t.computed_at.elapsed() >= PROCESS_TABLE_REFRESH)
+            }
+        };
+        if stale {
+            let mut rows = aggregate_processes(&self.metrics, self.selection_ts_range());
+            rows.sort_by(|a, b| b.peak_cpu_pct.total_cmp(&a.peak_cpu_pct));
+            self.process_table = Some(ProcessTable {
+                sample_count: self.metrics.len(),
+                selection: self.selection,
+                computed_at: Instant::now(),
+                rows,
             });
-        response
-            .response
-            .on_hover_text("Drag to select a time range");
+        }
+        self.process_table.as_ref().map_or(&[], |t| &t.rows)
     }
 
-    fn process_table(&self, ui: &mut egui::Ui) {
-        let mut procs = aggregate_processes(&self.metrics, self.selection_ts_range());
-        procs.sort_by(|a, b| b.peak_cpu_pct.total_cmp(&a.peak_cpu_pct));
+    fn process_table(&mut self, ui: &mut egui::Ui) {
+        let procs = self.process_rows();
 
         ui.label("Per-process breakdown (CPU normalized to whole-machine scale):");
         egui_extras::TableBuilder::new(ui)
@@ -881,7 +895,7 @@ impl DetailView {
                 }
             })
             .body(|mut body| {
-                for p in &procs {
+                for p in procs {
                     body.row(20.0, |mut tr| {
                         tr.col(|ui| {
                             ui.label(p.pid.to_string());
