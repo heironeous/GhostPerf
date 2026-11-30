@@ -288,6 +288,10 @@ impl DetailView {
         })
     }
 
+    pub fn session_id(&self) -> i64 {
+        self.session.id
+    }
+
     /// Recorded events and, while live, the agent's not-yet-written ones.
     fn all_events(&self) -> impl Iterator<Item = &Event> {
         self.events

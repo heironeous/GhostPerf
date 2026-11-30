@@ -56,6 +56,13 @@ impl AgentLink {
         self.lock().status
     }
 
+    /// Replaces the last status with what a command the UI just sent
+    /// (Start/Stop) is known to have done, so the controls update now rather
+    /// than at the next poll. The next poll overwrites it with the truth.
+    pub fn assume(&self, status: AgentStatus) {
+        self.lock().status = Some(status);
+    }
+
     /// Whether the agent says `session_id` is the one recording right now.
     pub fn is_recording(&self, session_id: i64) -> bool {
         self.status()

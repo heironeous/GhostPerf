@@ -10,6 +10,7 @@ mod format;
 mod icon;
 mod live;
 mod process_agg;
+mod startup;
 mod temps;
 mod views;
 
@@ -26,6 +27,8 @@ fn main() -> eframe::Result {
     )
     .unwrap_or_default();
     let db_path = config.resolved_db_path();
+    let startup = startup::parse_args(std::env::args().skip(1));
+    log::info!("opening on {startup:?}");
     // How often to fetch new data for a live session (Phase 7): every
     // sample, but at least once a second (a 10 s sample interval shouldn't
     // mean noticing the session ended 10 s late) and at most four times
@@ -47,7 +50,7 @@ fn main() -> eframe::Result {
         Box::new(move |cc| {
             icon::apply(cc);
             let link = agent_link::AgentLink::start(cc.egui_ctx.clone(), live_interval);
-            Ok(Box::new(app::GhostPerfApp::new(link, db_path)))
+            Ok(Box::new(app::GhostPerfApp::new(link, db_path, startup)))
         }),
     )
 }

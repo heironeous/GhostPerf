@@ -253,7 +253,7 @@ fn run() -> anyhow::Result<()> {
         } else if menu_event.id() == stop_item.id() {
             send_to_agent(agent_port(), "stop");
         } else if menu_event.id() == open_ui_item.id() {
-            if let Err(e) = open_ui::open_ui(&mut sys) {
+            if let Err(e) = open_ui::open_ui(&mut sys, recording) {
                 log::error!("failed to open UI: {e:#}");
             }
         } else if menu_event.id() == overlay_item.id() {
