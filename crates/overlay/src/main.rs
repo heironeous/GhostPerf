@@ -9,6 +9,7 @@ mod commands;
 mod live_reply;
 mod native_window;
 mod poller;
+mod readout;
 
 use global_hotkey::hotkey::HotKey;
 use global_hotkey::GlobalHotKeyManager;

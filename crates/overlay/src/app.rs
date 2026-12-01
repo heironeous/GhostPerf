@@ -8,13 +8,13 @@ use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use crate::commands::Command;
 use crate::native_window::NativeWindow;
 use crate::poller::{Poller, Reading};
+use crate::readout;
 
-/// Fixed logical size (DPI-independent egui points — see `OverlayConfig`'s
-/// doc on `margin_px`) for the small readout: four rows (`LiveReading::rows`),
-/// the widest being `GPU  100.0%  100 °C`. Not resizable: there's nothing
-/// to resize it with (no decorations, no mouse — see [`viewport`]), and a
-/// fixed size keeps corner placement simple.
-pub const WINDOW_SIZE: (f32, f32) = (170.0, 96.0);
+/// Fixed logical size (DPI-independent egui points, see `OverlayConfig`'s
+/// doc on `margin_px`): the panel `readout` draws. Not resizable: there's
+/// nothing to resize it with (no decorations, no mouse; see [`viewport`]),
+/// and a fixed size keeps corner placement simple.
+pub const WINDOW_SIZE: (f32, f32) = readout::SIZE;
 
 /// The window TODO.md Phase 6 asks for: click-through (so it never steals
 /// input from the game), borderless, always-on-top, no taskbar entry.
@@ -50,10 +50,6 @@ fn saved_position(config: &OverlayConfig) -> Option<egui::Pos2> {
 /// instead isn't reliable: the OS's window-move loop that `StartDrag` hands
 /// the drag to swallows the button release, so egui may never see it.
 const SETTLE: Duration = Duration::from_millis(500);
-
-/// Edit mode's outline and heading, so it's obvious the window can be
-/// grabbed and isn't click-through right now.
-const EDIT_ACCENT: egui::Color32 = egui::Color32::from_rgb(255, 176, 32);
 
 #[derive(Clone, Copy)]
 enum Placement {
@@ -278,53 +274,27 @@ impl eframe::App for OverlayApp {
         // press anywhere drags the window. Nothing here is worth copying.
         ui.style_mut().interaction.selectable_labels = false;
 
-        let alpha = (self.config.opacity.clamp(0.0, 1.0) * 255.0) as u8;
-        let whole_window = ui.max_rect();
-        let editing = self.editing;
-        egui::Frame::NONE
-            .fill(egui::Color32::from_black_alpha(
-                (alpha as u16 * 180 / 255) as u8,
-            ))
-            .inner_margin(8.0)
-            .show(ui, |ui| {
-                // The background covers the whole window, not just the text:
-                // sized to its content, it stopped short of the window's
-                // right and bottom edges, leaving a ragged box in the corner.
-                ui.set_min_size(ui.available_size());
-                let text = egui::Color32::from_white_alpha(alpha);
-                if editing {
-                    // In place of the readout, so the window keeps its size
-                    // and the position saved is the one it'll have locked.
-                    ui.colored_label(EDIT_ACCENT, egui::RichText::new("Drag to move").strong());
-                    ui.colored_label(text, "Untick \"Move Overlay\"");
-                    ui.colored_label(text, "in the tray to lock");
-                    return;
-                }
-                match &reading {
-                    Reading::NotRunning => {
-                        ui.colored_label(text, "GhostPerf agent not running");
-                    }
-                    Reading::Waiting => {
-                        ui.colored_label(text, "GhostPerf — waiting for data…");
-                    }
-                    Reading::Live(r) => {
-                        for row in r.rows() {
-                            ui.colored_label(text, row);
-                        }
-                    }
-                }
-            });
-        if editing {
-            ui.painter().rect_stroke(
-                whole_window,
-                0.0,
-                egui::Stroke::new(2.0, EDIT_ACCENT),
-                egui::StrokeKind::Inside,
-            );
-        }
+        // The whole window is the panel (see `readout`); its corners are
+        // transparent. In edit mode the panel says how to move it, in place
+        // of the readout, so the window keeps its size and the position
+        // saved is the one it'll have locked.
+        let content = if self.editing {
+            readout::Content::Editing
+        } else {
+            match &reading {
+                Reading::NotRunning => readout::Content::Message("Agent not running"),
+                Reading::Waiting => readout::Content::Message("Waiting for data…"),
+                Reading::Live(r) => readout::Content::Live(r),
+            }
+        };
+        readout::paint(
+            ui.painter(),
+            ui.max_rect(),
+            self.config.opacity.clamp(0.0, 1.0) as f32,
+            content,
+        );
     }
 }
-
 pub fn refresh_interval(config: &OverlayConfig) -> Duration {
     Duration::from_millis(config.refresh_interval_ms.max(50))
 }
