@@ -6,8 +6,10 @@ use storage::{PendingData, SessionSummary};
 use crate::agent_link::AgentLink;
 use crate::app::Action;
 use crate::data::{Db, SessionRow};
-use crate::format::{format_celsius, format_datetime, format_duration};
+use crate::format::{format_datetime, format_duration, format_pct, format_started};
 use crate::live;
+use crate::summary::event_label;
+use crate::theme;
 use crate::views::confirm_delete::{self, Choice};
 
 /// How often the list checks whether the agent has written to the
@@ -113,33 +115,30 @@ impl SessionsView {
         let mut action = None;
         let mut dirty = false;
 
+        // Five columns, where there were nine: the averages, memory and
+        // temperatures are all on the session's own page, and a table that
+        // wide ran its Open/Rename/Delete buttons off the right edge of a
+        // narrow window with no way to scroll to them. A click on the row
+        // opens it, and the rest is in the menu at the start of the row,
+        // which nothing can push out of view.
         TableBuilder::new(ui)
             .striped(true)
-            .column(Column::auto().at_least(140.0)) // date
-            .column(Column::auto().at_least(70.0)) // duration
-            .column(Column::remainder().at_least(120.0)) // label
-            .column(Column::auto().at_least(70.0)) // avg cpu
-            .column(Column::auto().at_least(70.0)) // peak cpu
-            .column(Column::auto().at_least(130.0)) // peak mem: "22848 MB (35%)"
-            .column(Column::auto().at_least(150.0)) // peak temp: "GPU 72 °C, Board 28 °C"
-            .column(Column::auto().at_least(60.0)) // events
-            // Actions: always Open, Rename, Delete. Deleting asks in a
-            // dialog (`confirm_delete`), so this column never changes width.
-            .column(Column::auto())
+            .sense(egui::Sense::click())
+            // Centred, so the text lines up with the row's menu button.
+            .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+            // As wide as what's in them and no wider: minimums sized for
+            // the old figures left room to spare that a narrow window
+            // didn't have.
+            .column(Column::auto()) // menu
+            .column(Column::auto()) // started
+            .column(Column::auto().at_least(50.0)) // duration
+            .column(Column::remainder().at_least(60.0).clip(true)) // label
+            .column(Column::auto()) // peak cpu
+            .column(Column::auto()) // events
             .header(20.0, |mut header| {
-                for label in [
-                    "Started",
-                    "Duration",
-                    "Label",
-                    "Avg CPU",
-                    "Peak CPU",
-                    "Peak Mem",
-                    "Peak Temp",
-                    "Events",
-                    "",
-                ] {
+                for label in ["", "Started", "Duration", "Label", "Peak CPU", "Events"] {
                     header.col(|ui| {
-                        ui.strong(label);
+                        ui.label(theme::caption(label));
                     });
                 }
             })
@@ -153,20 +152,51 @@ impl SessionsView {
                         .filter(|_| is_recording)
                         .map(|p| live::with_pending(&row.summary, &p.samples, &p.events));
                     let summary = merged.as_ref().unwrap_or(&row.summary);
-                    body.row(22.0, |mut tr| {
+                    let editing =
+                        matches!(&self.renaming, Some((editing_id, _)) if *editing_id == id);
+                    body.row(28.0, |mut tr| {
                         tr.col(|ui| {
-                            ui.label(format_datetime(row.session.started_at));
+                            ui.menu_button("⋯", |ui| {
+                                if ui.button("Open").clicked() {
+                                    action = Some(Action::OpenDetail(id));
+                                    ui.close();
+                                }
+                                if ui.button("Rename").clicked() {
+                                    self.renaming =
+                                        Some((id, row.session.label.clone().unwrap_or_default()));
+                                    ui.close();
+                                }
+                                ui.separator();
+                                if ui
+                                    .button(egui::RichText::new("Delete…").color(theme::BAD))
+                                    .clicked()
+                                {
+                                    self.delete_confirm = Some(id);
+                                    ui.close();
+                                }
+                            })
+                            .response
+                            .on_hover_text("Open, rename or delete");
+                        });
+                        tr.col(|ui| {
+                            ui.label(format_started(row.session.started_at))
+                                .on_hover_text(format_datetime(row.session.started_at));
                         });
                         tr.col(|ui| {
                             if is_recording {
-                                // One line: table cells stack top-down.
-                                ui.horizontal(|ui| {
-                                    ui.label(format_duration(
-                                        row.session.started_at,
-                                        Some(live::now_millis()),
-                                    ));
-                                    ui.colored_label(egui::Color32::RED, "● recording");
-                                });
+                                // A dot rather than the word, to keep the
+                                // column narrow.
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "● {}",
+                                        format_duration(
+                                            row.session.started_at,
+                                            Some(live::now_millis()),
+                                        )
+                                    ))
+                                    .color(theme::RECORDING),
+                                )
+                                .on_hover_text("Recording now");
                             } else {
                                 ui.label(format_duration(
                                     row.session.started_at,
@@ -175,69 +205,63 @@ impl SessionsView {
                             }
                         });
                         tr.col(|ui| {
-                            if let Some((editing_id, text)) = &mut self.renaming {
-                                if *editing_id == id {
-                                    let resp = ui.text_edit_singleline(text);
-                                    if resp.lost_focus()
-                                        && ui.input(|i| i.key_pressed(egui::Key::Enter))
-                                    {
+                            if let Some((_, text)) = self.renaming.as_mut().filter(|_| editing) {
+                                let resp = ui.add(
+                                    egui::TextEdit::singleline(text)
+                                        .hint_text("Label")
+                                        .desired_width(f32::INFINITY),
+                                );
+                                if !resp.has_focus() && !resp.lost_focus() {
+                                    resp.request_focus();
+                                }
+                                if resp.lost_focus() {
+                                    if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                                         let label = (!text.trim().is_empty())
                                             .then(|| text.trim().to_string());
                                         if let Err(e) = db.rename(id, label.as_deref()) {
                                             log::error!("rename failed: {e:#}");
                                         }
-                                        self.renaming = None;
                                         dirty = true;
                                     }
-                                    return;
+                                    // Enter saves; Escape or clicking away
+                                    // leaves the label as it was.
+                                    self.renaming = None;
                                 }
+                                return;
                             }
-                            ui.label(row.session.label.as_deref().unwrap_or("—"));
+                            match row.session.label.as_deref().map(str::trim) {
+                                Some(label) if !label.is_empty() => ui.label(label),
+                                _ => ui.label(theme::caption("—")),
+                            };
                         });
                         tr.col(|ui| {
-                            ui.label(
-                                summary
-                                    .avg_cpu_pct
-                                    .map_or_else(|| "—".into(), |v| format!("{v:.1}%")),
-                            );
-                        });
-                        tr.col(|ui| {
-                            ui.label(
-                                summary
-                                    .peak_cpu_pct
-                                    .map_or_else(|| "—".into(), |v| format!("{v:.1}%")),
-                            );
-                        });
-                        tr.col(|ui| {
-                            ui.label(
-                                match (summary.peak_mem_used_mb, summary.peak_mem_used_pct) {
-                                    (Some(mb), Some(pct)) => format!("{mb:.0} MB ({pct:.0}%)"),
-                                    (Some(mb), None) => format!("{mb:.0} MB"),
-                                    (None, _) => "—".into(),
-                                },
-                            );
-                        });
-                        tr.col(|ui| {
-                            ui.label(format_peak_temps(&summary.peak_temps));
+                            ui.label(summary.peak_cpu_pct.map_or_else(|| "—".into(), format_pct));
                         });
                         tr.col(|ui| {
                             let total: i64 = summary.event_counts.iter().map(|(_, c)| c).sum();
-                            ui.label(total.to_string());
+                            if total > 0 {
+                                let lines: Vec<String> = summary
+                                    .event_counts
+                                    .iter()
+                                    .map(|(kind, n)| format!("{n} × {}", event_label(kind)))
+                                    .collect();
+                                ui.label(
+                                    egui::RichText::new(format!("● {total}")).color(theme::WARN),
+                                )
+                                .on_hover_text(lines.join("\n"));
+                            } else {
+                                ui.label(theme::caption("—"));
+                            }
                         });
-                        tr.col(|ui| {
-                            ui.horizontal(|ui| {
-                                if ui.button("Open").clicked() {
-                                    action = Some(Action::OpenDetail(id));
-                                }
-                                if ui.button("Rename").clicked() {
-                                    self.renaming =
-                                        Some((id, row.session.label.clone().unwrap_or_default()));
-                                }
-                                if ui.button("Delete").clicked() {
-                                    self.delete_confirm = Some(id);
-                                }
-                            });
-                        });
+                        // Not while its label is being typed: a click beside
+                        // the box should end the edit, not leave the page.
+                        let row_response = tr.response();
+                        if !editing {
+                            if row_response.clicked() {
+                                action = Some(Action::OpenDetail(id));
+                            }
+                            row_response.on_hover_cursor(egui::CursorIcon::PointingHand);
+                        }
                     });
                 }
             });
@@ -265,33 +289,5 @@ impl SessionsView {
             self.refresh(db);
         }
         action
-    }
-}
-
-/// `GPU 72 °C, Board 28 °C`, hottest kind first (the order the summary
-/// query returns), or `—` for a session without temperatures.
-fn format_peak_temps(peaks: &[(storage::SensorKind, f64)]) -> String {
-    if peaks.is_empty() {
-        return "—".into();
-    }
-    peaks
-        .iter()
-        .map(|(kind, c)| format!("{} {}", kind.label(), format_celsius(*c)))
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use storage::SensorKind;
-
-    #[test]
-    fn peak_temps_list_each_kind_or_a_dash() {
-        assert_eq!(format_peak_temps(&[]), "—");
-        assert_eq!(
-            format_peak_temps(&[(SensorKind::Gpu, 71.6), (SensorKind::Board, 27.85)]),
-            "GPU 72 °C, Board 28 °C"
-        );
     }
 }

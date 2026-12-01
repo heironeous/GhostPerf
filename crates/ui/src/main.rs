@@ -12,7 +12,9 @@ mod icon;
 mod live;
 mod process_agg;
 mod startup;
+mod summary;
 mod temps;
+mod theme;
 mod views;
 
 fn main() -> eframe::Result {
@@ -44,6 +46,7 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             icon::apply(cc);
+            theme::apply(&cc.egui_ctx);
             let link = agent_link::AgentLink::start(cc.egui_ctx.clone());
             Ok(Box::new(app::GhostPerfApp::new(link, db_path, startup)))
         }),

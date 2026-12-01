@@ -5,6 +5,8 @@ use agent_config::AgentStatus;
 use crate::agent_link::AgentLink;
 use crate::data::Db;
 use crate::startup::Startup;
+use crate::theme;
+use crate::views::trailing::Trailing;
 use crate::views::{session_detail, session_list, settings};
 
 pub enum View {
@@ -191,48 +193,52 @@ fn started_session_id(reply: &str) -> Option<i64> {
 impl eframe::App for GhostPerfApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let mut top_action = None;
-        egui::Panel::top("top_bar").show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.heading("GhostPerf");
-                ui.separator();
-                if ui.button("Sessions").clicked() {
-                    top_action = Some(Action::BackToSessions);
-                }
-                if ui.button("Settings").clicked() {
-                    top_action = Some(Action::OpenSettings);
-                }
-                ui.separator();
+        // The database path used to sit at the right of this bar on every
+        // page; it's in Settings, where it's looked for.
+        let bar = egui::Frame::new()
+            .fill(theme::CARD)
+            .inner_margin(egui::Margin::symmetric(16, 8));
+        let on_settings = matches!(self.view, View::Settings(_));
+        let mut tab_action = None;
+        egui::Panel::top("top_bar").frame(bar).show(ui, |ui| {
+            let trailing = Trailing::new(ui, "recording-controls");
+            let mut controls = |ui: &mut egui::Ui| {
                 if let Some(action) = self.recording_controls(ui) {
                     top_action = Some(action);
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(self.db_path.display().to_string()).weak(),
-                        )
-                        .truncate(),
-                    );
-                });
+            };
+            let mut below = true;
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("GhostPerf")
+                        .size(17.0)
+                        .strong()
+                        .color(theme::TEXT),
+                );
+                ui.add_space(12.0);
+                if ui.selectable_label(!on_settings, "Sessions").clicked() {
+                    tab_action = Some(Action::BackToSessions);
+                }
+                if ui.selectable_label(on_settings, "Settings").clicked() {
+                    tab_action = Some(Action::OpenSettings);
+                }
+                if trailing.fits(ui) {
+                    below = false;
+                    trailing.show_right(ui, &mut controls);
+                }
             });
+            if below {
+                trailing.show(ui, &mut controls);
+            }
         });
-        if let Some(action) = top_action {
+        if let Some(action) = tab_action.or(top_action) {
             self.apply(action);
         }
 
-        // Export bar for the open session: a bottom panel, like a status bar,
-        // so it stays visible however far the page below is scrolled. It has
-        // to be added before the CentralPanel, which takes the space left
-        // over.
-        if self.db_open_error.is_none() {
-            if let View::Detail(detail) = &mut self.view {
-                egui::Panel::bottom("export_bar").show(ui, |ui| {
-                    ui.add_space(2.0);
-                    detail.export_controls(ui);
-                });
-            }
-        }
-
-        egui::CentralPanel::default().show(ui, |ui| {
+        let page = egui::Frame::new()
+            .fill(theme::BG)
+            .inner_margin(egui::Margin::symmetric(20, 14));
+        egui::CentralPanel::default().frame(page).show(ui, |ui| {
             if let Some(err) = &self.db_open_error {
                 ui.colored_label(
                     egui::Color32::RED,
@@ -244,8 +250,14 @@ impl eframe::App for GhostPerfApp {
 
             let Some(db) = &self.db else { return };
             let link = &self.link;
+            // The right margin keeps the page clear of the scroll bar, which
+            // egui draws over the content.
+            let page = egui::Frame::new().inner_margin(egui::Margin {
+                right: 14,
+                ..Default::default()
+            });
             let action = egui::ScrollArea::vertical()
-                .show(ui, |ui| match &mut self.view {
+                .show(ui, |ui| page.show(ui, |ui| match &mut self.view {
                     // These two watch the recording session themselves:
                     // the list for its row's figures, the detail view while
                     // it shows a live session.
@@ -255,7 +267,7 @@ impl eframe::App for GhostPerfApp {
                         link.watch(None);
                         v.ui(ui)
                     }
-                })
+                }).inner)
                 .inner;
             if let Some(action) = action {
                 self.apply(action);

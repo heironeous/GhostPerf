@@ -5,9 +5,20 @@
 
 /// `2026-11-17 14:32:05` in the local timezone.
 pub fn format_datetime(ms: i64) -> String {
+    local_time(ms, "%Y-%m-%d %H:%M:%S")
+}
+
+/// `2026-11-17 14:32`: the session list's Started column, which is kept
+/// narrow so the list fits a narrow window. The session's page has the
+/// seconds.
+pub fn format_started(ms: i64) -> String {
+    local_time(ms, "%Y-%m-%d %H:%M")
+}
+
+fn local_time(ms: i64, format: &str) -> String {
     match chrono::DateTime::from_timestamp_millis(ms) {
         Some(utc) => chrono::DateTime::<chrono::Local>::from(utc)
-            .format("%Y-%m-%d %H:%M:%S")
+            .format(format)
             .to_string(),
         None => "invalid timestamp".to_string(),
     }
@@ -201,5 +212,10 @@ mod tests {
             .format("%Y-%m-%d %H:%M:%S")
             .to_string();
         assert_eq!(format_datetime(ms), expected);
+        assert_eq!(
+            format_started(ms),
+            expected[..expected.len() - 3],
+            "the same without the seconds"
+        );
     }
 }

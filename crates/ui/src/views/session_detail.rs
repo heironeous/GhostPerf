@@ -1,6 +1,7 @@
 use std::time::{Duration, Instant};
 
-use egui_plot::{HoverPosition, Legend, Line, Plot, PlotPoint, VLine};
+use egui::{Color32, RichText};
+use egui_plot::{HoverPosition, Line, Plot, PlotPoint, Span, VLine};
 use storage::{Event, MetricSample, NewEvent, PendingData, Session};
 
 use crate::agent_link::AgentLink;
@@ -14,7 +15,10 @@ use crate::format::{
 };
 use crate::live;
 use crate::process_agg::{aggregate_processes, ProcessAgg};
+use crate::summary::{event_counts, event_label, Summary};
+use crate::theme;
 use crate::views::confirm_delete::{self, Choice};
+use crate::views::trailing::Trailing;
 
 /// How often a live view reads the database when no `tail` has come in
 /// (the agent isn't answering, or answers without new data). Cheap: two
@@ -26,6 +30,10 @@ const LIVE_DB_POLL: Duration = Duration::from_secs(1);
 /// selection (or the whole session), which for a long recording is far
 /// more work than drawing the charts.
 const PROCESS_TABLE_REFRESH: Duration = Duration::from_secs(1);
+
+/// The process table lists this many until "Show all" is clicked. A busy
+/// machine has a hundred or more, which made the page mostly table.
+const PROCESS_ROWS_SHOWN: usize = 10;
 
 /// The per-process table's rows, and what they were computed from.
 struct ProcessTable {
@@ -52,7 +60,7 @@ struct LiveFeed {
     last_poll: Instant,
 }
 
-/// One y-axis width (ui points) for every chart *and* the overview strip.
+/// One y-axis width (ui points) for every chart *and* the timeline strip.
 /// `egui_plot` otherwise sizes each plot's y-axis to its own tick labels
 /// ("100" vs "20000000"), so each plot area started at a different x and
 /// the same timestamp was drawn up to ~50 px apart from one chart to the
@@ -61,42 +69,119 @@ struct LiveFeed {
 /// `format_*` label functions are kept short enough to fit (see the
 /// `format` tests).
 const Y_AXIS_WIDTH: f32 = 72.0;
-const PLOT_HEIGHT: f32 = 140.0;
-const OVERVIEW_HEIGHT: f32 = 60.0;
-/// Width of the title column left of every plot. Fixed, and the same for
-/// all of them including the overview strip, for the same reason as
-/// `Y_AXIS_WIDTH`: the plots must start at the same x. Wide enough for the
-/// longest title ("Temperature") on one line.
-const TITLE_WIDTH: f32 = 96.0;
-/// Height of the one-line row shown in place of a chart with no data.
-const UNAVAILABLE_HEIGHT: f32 = 24.0;
+const PLOT_HEIGHT: f32 = 120.0;
+const TIMELINE_HEIGHT: f32 = 48.0;
 
 const DISK_QUEUE_HINT: &str = "Average number of disk requests waiting or in service, \
     all physical disks. Sustained values above about 2 per disk mean I/O is backing up, \
-    even when the byte rates above look low.";
+    even when the byte rates look low.";
 const CPU_PERF_HINT: &str = "Performance: the CPU's speed relative to its base clock \
     (over 100% is turbo; the clock is on hover). Limit: the most the CPU is currently \
     allowed, 100% when nothing holds it back. A limit dropping under load is the CPU \
-    throttling for heat or power (marked as cpu_throttle). Windows doesn't say which.";
+    throttling for heat or power (marked as CPU throttling). Windows doesn't say which.";
 const TEMP_HINT: &str = "Every temperature sensor Windows exposes without admin rights: \
     GPUs (as Task Manager reads them) and ACPI thermal zones (a motherboard or chassis \
     sensor, never the CPU die). The CPU's own temperature isn't readable this way.";
+const CPU_HINT: &str = "Whole-machine CPU use. Tick \"Per core\" to add a line for each \
+    logical processor; hover one to see which (CPU 0, CPU 1, … as Task Manager numbers \
+    them).";
 
 const PERF_SERIES: &str = "Performance";
+const MEM_SERIES: &str = "Memory";
 
-const CPU_HINT: &str = "Whole-machine CPU use. Tick \"Per core\" in the legend to add a \
-    line for each logical processor; hover one to see which (CPU 0, CPU 1, … as Task \
-    Manager numbers them).";
-
-/// The legend entry, and the name of every line, of the CPU chart's
-/// per-processor series. One name, so the legend has a single entry that
-/// shows or hides them all, however many processors there are: a legend
-/// entry each would overflow the chart on a many-core machine. The hover
-/// text tells them apart instead (`cpu_hover_label`).
+/// The name of every line of the CPU chart's per-processor series. One
+/// name for all of them; the hover text tells them apart instead
+/// (`cpu_hover_label`).
 const PER_CORE_SERIES: &str = "Per core";
 
 /// Muted and thin, so the total stays the line that stands out.
-const PER_CORE_COLOR: egui::Color32 = egui::Color32::from_rgb(110, 135, 170);
+const PER_CORE_COLOR: Color32 = Color32::from_rgb(0x4a, 0x5a, 0x74);
+
+/// The charts the view can show, in page order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChartKind {
+    Cpu,
+    Memory,
+    Disk,
+    Network,
+    CpuSpeed,
+    DiskQueue,
+    Temperature,
+}
+
+const CHARTS: [ChartKind; 7] = [
+    ChartKind::Cpu,
+    ChartKind::Memory,
+    ChartKind::Disk,
+    ChartKind::Network,
+    ChartKind::CpuSpeed,
+    ChartKind::DiskQueue,
+    ChartKind::Temperature,
+];
+
+/// Which charts are on, indexed like `CHARTS`. The four that say what the
+/// machine was doing; the others are for digging into a specific question
+/// (throttling, I/O backing up, heat) and are a click away.
+type ShownCharts = [bool; 7];
+const DEFAULT_SHOWN: ShownCharts = [true, true, true, true, false, false, false];
+
+impl ChartKind {
+    fn index(self) -> usize {
+        CHARTS.iter().position(|&k| k == self).unwrap_or(0)
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            ChartKind::Cpu => "CPU",
+            ChartKind::Memory => "Memory",
+            ChartKind::Disk => "Disk",
+            ChartKind::Network => "Network",
+            ChartKind::CpuSpeed => "CPU speed",
+            ChartKind::DiskQueue => "Disk queue",
+            ChartKind::Temperature => "Temperature",
+        }
+    }
+
+    fn hint(self) -> &'static str {
+        match self {
+            ChartKind::Cpu => CPU_HINT,
+            ChartKind::Memory => "Memory in use, as a percentage of total (megabytes on hover)",
+            ChartKind::Disk => "Bytes read and written per second, all processes",
+            ChartKind::Network => "Bytes received and sent per second, all adapters",
+            ChartKind::CpuSpeed => CPU_PERF_HINT,
+            ChartKind::DiskQueue => DISK_QUEUE_HINT,
+            ChartKind::Temperature => TEMP_HINT,
+        }
+    }
+
+    /// Why the chart can't be shown for this session, or `None` if it can.
+    /// Sessions recorded before a figure existed, or on a machine without
+    /// the counter or sensor, have none, and an empty chart would only look
+    /// like a recording fault.
+    fn unavailable(self, data: &ChartData) -> Option<&'static str> {
+        match self {
+            ChartKind::CpuSpeed if data.perf.is_empty() => Some(
+                "Not recorded: Windows' processor performance counters couldn't be read, or \
+                 this session predates them.",
+            ),
+            ChartKind::DiskQueue if data.disk_queue.is_empty() => Some(
+                "Not recorded: the disk queue counter couldn't be read, or this session \
+                 predates it.",
+            ),
+            ChartKind::Temperature if data.temps.lines.is_empty() => Some(
+                "Not recorded: no temperature sensor was readable, or this session predates \
+                 temperatures.",
+            ),
+            _ => None,
+        }
+    }
+}
+
+/// Which charts are on, kept in egui's memory rather than the view, so the
+/// choice carries over to the next session opened.
+fn shown_charts_id() -> egui::Id {
+    egui::Id::unique("ghostperf-shown-charts")
+}
 
 /// The CPU chart's hover. Every per-processor line has the same name, so
 /// which processor it is comes from finding the point under the cursor in
@@ -137,27 +222,6 @@ fn cpu_hover_label(
     hover_label(pos, format_pct, event_kinds)
 }
 
-/// Lays out one plot with its title in a column to its left, vertically
-/// centered, with `hint` on hover. The title used to be only the legend's
-/// series name, inside the plot's corner, which is easy to miss when
-/// scanning down the stack.
-fn titled(
-    ui: &mut egui::Ui,
-    title: &str,
-    hint: &str,
-    height: f32,
-    add_plot: impl FnOnce(&mut egui::Ui),
-) {
-    ui.horizontal(|ui| {
-        ui.allocate_ui_with_layout(
-            egui::vec2(TITLE_WIDTH, height),
-            egui::Layout::centered_and_justified(egui::Direction::TopDown),
-            |ui| ui.strong(title).on_hover_text(hint),
-        );
-        add_plot(ui);
-    });
-}
-
 /// Y grid step sizes for `egui_plot::uniform_grid_spacer`: the smallest of
 /// 1, 2, 10, 20, 100, 200, … that's at least `base_step_size` (the plot-unit
 /// size of `egui_plot`'s minimum grid spacing), plus the next two.
@@ -189,7 +253,7 @@ fn nice_grid_steps(input: egui_plot::GridInput) -> [f64; 3] {
 }
 
 /// Hover text: series name and value in its unit, then the time. Event
-/// markers (`VLine`s, named after their kind) get just their name and time:
+/// markers (`VLine`s, named after their kind) get what happened and when:
 /// the "value" of a vertical line is only wherever the cursor happens to be.
 fn hover_label(
     pos: &HoverPosition<'_>,
@@ -202,7 +266,7 @@ fn hover_label(
             position,
             ..
         } if event_kinds.iter().any(|k| k == plot_name) => {
-            format!("{plot_name}\n{:.1} s", position.x)
+            format!("{}\n{:.1} s", event_label(plot_name), position.x)
         }
         HoverPosition::NearDataPoint {
             plot_name,
@@ -215,12 +279,10 @@ fn hover_label(
     })
 }
 
-const MEM_SERIES: &str = "Mem used";
-
-/// The memory chart plots percent of total, so the absolute figures that
-/// used to be its y-axis live in its hover text instead:
-/// `Mem used: 35% (22848 MB of 65329 MB)`. `mem_mb[i]` is `(used, total)`
-/// for the `i`th plotted point, which is what `index` refers to.
+/// The memory chart plots percent of total, so the absolute figures live in
+/// its hover text: `Memory: 35% (22848 MB of 65329 MB)`. `mem_mb[i]` is
+/// `(used, total)` for the `i`th plotted point, which is what `index`
+/// refers to.
 fn mem_hover_label(
     pos: &HoverPosition<'_>,
     mem_mb: &[(f32, f32)],
@@ -275,46 +337,176 @@ fn perf_hover_label(
     hover_label(pos, format_pct, event_kinds)
 }
 
-/// A one-line row in place of a chart that has nothing to show, so a
-/// missing sensor reads as "not available" rather than as a recording fault.
-fn unavailable(ui: &mut egui::Ui, title: &str, hint: &str, message: &str) {
-    titled(ui, title, hint, UNAVAILABLE_HEIGHT, |ui| {
-        ui.weak(message);
-    });
-}
-
-/// Color per event `kind`, shared between the chart markers and the legend
-/// so a stall always looks like a stall across the view.
-fn event_color(kind: &str) -> egui::Color32 {
+/// Color per event `kind`, shared between the chart markers and the
+/// summary's key so a stall always looks like a stall across the view.
+fn event_color(kind: &str) -> Color32 {
     match kind {
-        "stall" => egui::Color32::from_rgb(255, 165, 0),
-        "cpu_spike" => egui::Color32::RED,
-        "mem_spike" => egui::Color32::from_rgb(200, 0, 200),
-        "temp_spike" => egui::Color32::from_rgb(255, 90, 60),
-        "cpu_throttle" => egui::Color32::from_rgb(0, 190, 190),
-        k if k.starts_with("eventlog_") => egui::Color32::GRAY,
-        _ => egui::Color32::LIGHT_BLUE,
+        "stall" => theme::WARN,
+        "cpu_spike" => theme::BAD,
+        "mem_spike" => Color32::from_rgb(0xc0, 0x7b, 0xf2),
+        "temp_spike" => Color32::from_rgb(0xff, 0x7a, 0x45),
+        "cpu_throttle" => Color32::from_rgb(0x4f, 0xc8, 0xd6),
+        k if k.starts_with("eventlog_") => theme::MUTED,
+        _ => Color32::LIGHT_BLUE,
     }
 }
 
-/// The overview/selector strip under the charts: CPU over the whole session,
-/// where dragging selects a time range (`selection`, in seconds since the
-/// start) for the per-process table. A free function over the fields it
-/// changes, so `DetailView::charts` can call it while it still borrows the
-/// chart data for the points.
-fn overview(
+/// Green, amber or red for a reading against two thresholds.
+fn level_color(value: f64, warn: f64, bad: f64) -> Color32 {
+    if value >= bad {
+        theme::BAD
+    } else if value >= warn {
+        theme::WARN
+    } else {
+        theme::TEXT
+    }
+}
+
+/// A chart's main line: the accent color, with the area under it lightly
+/// filled when it's the chart's only line.
+fn main_line<'a>(name: &str, points: &'a [PlotPoint], filled: bool) -> Line<'a> {
+    let line = Line::new(name, points).color(theme::ACCENT).width(1.6);
+    if filled {
+        line.fill(0.0).fill_alpha(0.12)
+    } else {
+        line
+    }
+}
+
+fn second_line<'a>(name: &str, points: &'a [PlotPoint]) -> Line<'a> {
+    Line::new(name, points).color(theme::SECOND).width(1.4)
+}
+
+/// A chart's title row: its name (with `hint` on hover), a key for each
+/// line, and `right` at the far end.
+fn chart_header(
+    ui: &mut egui::Ui,
+    kind: ChartKind,
+    keys: &[(&str, Color32)],
+    right: impl FnOnce(&mut egui::Ui),
+) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(kind.title()).strong())
+            .on_hover_text(kind.hint());
+        for (name, color) in keys {
+            ui.add_space(4.0);
+            ui.label(RichText::new("●").small().color(*color));
+            ui.label(theme::caption(*name));
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), right);
+    });
+}
+
+/// One figure in the summary row: a caption over a large value.
+struct Stat {
+    caption: &'static str,
+    value: String,
+    color: Color32,
+    hint: String,
+}
+
+const STAT_MIN_WIDTH: f32 = 140.0;
+const STAT_HEIGHT: f32 = 62.0;
+const STAT_GAP: f32 = 10.0;
+
+/// The summary figures as tiles of equal width across the page, wrapping
+/// to more rows when the window is narrow. Painted at a size worked out
+/// up front: egui can't wrap a framed group (it only learns the group's
+/// width after placing it), and unwrapped they pushed the whole page wider
+/// than a small window.
+fn stat_tiles(ui: &mut egui::Ui, stats: &[Stat]) {
+    let width = ui.available_width();
+    let per_row = (((width + STAT_GAP) / (STAT_MIN_WIDTH + STAT_GAP)).floor() as usize)
+        .clamp(1, stats.len().max(1));
+    let tile_w = (width - STAT_GAP * (per_row - 1) as f32) / per_row as f32;
+    for row in stats.chunks(per_row) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = STAT_GAP;
+            for stat in row {
+                let (rect, response) =
+                    ui.allocate_exact_size(egui::vec2(tile_w, STAT_HEIGHT), egui::Sense::hover());
+                let painter = ui.painter();
+                painter.rect(
+                    rect,
+                    egui::CornerRadius::same(10),
+                    theme::CARD,
+                    egui::Stroke::new(1.0, theme::CARD_STROKE),
+                    egui::StrokeKind::Inside,
+                );
+                let left = rect.left() + 14.0;
+                painter.text(
+                    egui::pos2(left, rect.top() + 10.0),
+                    egui::Align2::LEFT_TOP,
+                    stat.caption,
+                    egui::FontId::proportional(11.5),
+                    theme::MUTED,
+                );
+                painter.text(
+                    egui::pos2(left, rect.bottom() - 10.0),
+                    egui::Align2::LEFT_BOTTOM,
+                    &stat.value,
+                    egui::FontId::proportional(22.0),
+                    stat.color,
+                );
+                if !stat.hint.is_empty() {
+                    response.on_hover_text(&stat.hint);
+                }
+            }
+        });
+        ui.add_space(STAT_GAP - ui.spacing().item_spacing.y);
+    }
+}
+
+/// Y grid for the 0–100% charts: lines at every quarter, labels at 0, 50
+/// and 100. The general grid (`nice_grid_steps`) gave lines and labels
+/// every 20%, six labels on a short chart. Zoomed in to less than about
+/// half the range, the general grid takes over so the axis keeps labels.
+fn percent_grid(input: egui_plot::GridInput) -> Vec<egui_plot::GridMark> {
+    let (lo, hi) = input.bounds;
+    if hi - lo < 40.0 {
+        return egui_plot::uniform_grid_spacer(nice_grid_steps)(input);
+    }
+    (-4..=8)
+        .map(|i| f64::from(i) * 25.0)
+        .filter(|v| (lo..=hi).contains(v))
+        .map(|value| egui_plot::GridMark {
+            value,
+            step_size: if value % 50.0 == 0.0 { 50.0 } else { 25.0 },
+        })
+        .collect()
+}
+
+/// Labels for `percent_grid`: the halves only, unless zoomed in (then
+/// every line has one, as on the other charts).
+fn percent_axis_label(mark: egui_plot::GridMark, range: &std::ops::RangeInclusive<f64>) -> String {
+    let zoomed = range.end() - range.start() < 40.0;
+    if zoomed || mark.value % 50.0 == 0.0 {
+        format_pct(mark.value)
+    } else {
+        String::new()
+    }
+}
+
+/// The timeline strip under the charts: CPU over the whole session, where
+/// dragging selects a time range (`selection`, in seconds since the start)
+/// for the process table. A free function over the fields it changes, so
+/// `DetailView::charts` can call it while it still borrows the chart data.
+fn timeline(
     ui: &mut egui::Ui,
     session_id: i64,
     points: &[PlotPoint],
     selection: &mut Option<(f64, f64)>,
     drag_start: &mut Option<f64>,
 ) {
-    let response = Plot::new(("overview", session_id))
-        .height(OVERVIEW_HEIGHT)
+    let response = Plot::new(("timeline", session_id))
+        .height(TIMELINE_HEIGHT)
+        .show_background(false)
         .show_axes([true, true])
-        .show_grid([true, false])
+        .show_grid([false, false])
         .y_axis_min_width(Y_AXIS_WIDTH)
         .y_axis_formatter(|_mark, _range| String::new())
+        .x_axis_formatter(|mark, _range| format!("{:.0} s", mark.value))
+        .include_y(0.0)
         .label_formatter(|pos| {
             let x = match pos {
                 HoverPosition::NearDataPoint { position, .. }
@@ -326,11 +518,21 @@ fn overview(
         .allow_zoom(false)
         .allow_scroll(false)
         .allow_boxed_zoom(false)
+        .allow_double_click_reset(false)
         .show(ui, |plot_ui| {
-            plot_ui.line(Line::new("CPU %", points));
+            plot_ui.line(
+                Line::new("CPU", points)
+                    .color(theme::MUTED)
+                    .width(1.0)
+                    .fill(0.0)
+                    .fill_alpha(0.15),
+            );
             if let Some((a, b)) = *selection {
-                plot_ui.vline(VLine::new("start", a).color(egui::Color32::YELLOW));
-                plot_ui.vline(VLine::new("end", b).color(egui::Color32::YELLOW));
+                plot_ui.span(
+                    Span::new("Selected", a..=b)
+                        .fill(theme::ACCENT.gamma_multiply(0.25))
+                        .border_color(theme::ACCENT),
+                );
             }
 
             let plot_response = plot_ui.response();
@@ -355,7 +557,28 @@ fn overview(
         });
     response
         .response
-        .on_hover_text("Drag to select a time range");
+        .on_hover_text("Drag to pick a time range for the process list; double-click to clear it");
+}
+
+/// Shows `path` selected in Explorer (its folder elsewhere).
+fn reveal(path: &std::path::Path) {
+    #[cfg(windows)]
+    let result = {
+        use std::os::windows::process::CommandExt;
+        // Raw: Explorer parses its own command line, and the standard
+        // quoting of an argument with a space ("/select,C:\a b\c") isn't a
+        // form it understands.
+        std::process::Command::new("explorer")
+            .raw_arg(format!("/select,\"{}\"", path.display()))
+            .spawn()
+    };
+    #[cfg(not(windows))]
+    let result = std::process::Command::new("xdg-open")
+        .arg(path.parent().unwrap_or(path))
+        .spawn();
+    if let Err(e) = result {
+        log::warn!("couldn't show {}: {e}", path.display());
+    }
 }
 
 pub struct DetailView {
@@ -366,18 +589,18 @@ pub struct DetailView {
     chart_data: ChartData,
     /// Cached, see `process_table`.
     process_table: Option<ProcessTable>,
+    /// Every process, or the first `PROCESS_ROWS_SHOWN`.
+    show_all_processes: bool,
     /// Brush-selected window, in seconds-since-session-start (the same unit
     /// used for the plots' x axis) — `None` means "whole session".
     selection: Option<(f64, f64)>,
     drag_start: Option<f64>,
-    label_edit: String,
-    export_path: String,
-    export_as_json: bool,
-    /// Result of the last Export click (`Ok(path)` / `Err(message)`), shown
-    /// next to the export controls rather than in `status`; see
-    /// `export_controls`.
-    export_status: Option<Result<String, String>>,
-    /// Rename/delete failures, shown under the header next to those buttons.
+    /// The label being typed, while renaming.
+    renaming: Option<String>,
+    /// Result of the last export (`Ok(path)` / `Err(message)`), shown under
+    /// the header with a button to show the file.
+    export_status: Option<Result<std::path::PathBuf, String>>,
+    /// Rename/delete/live-update failures, shown under the header.
     status: Option<String>,
     delete_confirm: bool,
     /// `Some` while the session is recording: the view then keeps reading
@@ -397,9 +620,9 @@ pub struct DetailView {
     /// session that was being followed ends, so it then looks like any other
     /// finished session rather than stuck on its last five minutes.
     reset_bounds: bool,
-    /// Whether the CPU chart draws every logical processor, toggled from its
-    /// legend's "Per core" entry. Off when a session opens: a line per
-    /// processor buries the total on a many-core machine.
+    /// Whether the CPU chart draws every logical processor. Off when a
+    /// session opens: a line per processor buries the total on a many-core
+    /// machine.
     show_cores: bool,
 }
 
@@ -416,13 +639,6 @@ impl DetailView {
             pending_events: Vec::new(),
             last_poll: Instant::now(),
         });
-        let label_edit = session.label.clone().unwrap_or_default();
-        let default_ext = "csv";
-        let export_path = agent_config::data_dir()
-            .join("exports")
-            .join(format!("session-{id}.{default_ext}"))
-            .display()
-            .to_string();
         let chart_data = ChartData::new(session.started_at, &metrics);
         Ok(Self {
             session,
@@ -430,11 +646,10 @@ impl DetailView {
             events,
             chart_data,
             process_table: None,
+            show_all_processes: false,
             selection: None,
             drag_start: None,
-            label_edit,
-            export_path,
-            export_as_json: false,
+            renaming: None,
             export_status: None,
             status: None,
             delete_confirm: false,
@@ -561,63 +776,15 @@ impl DetailView {
         let mut action = None;
         self.update_live(ui.ctx(), db, link);
 
-        ui.horizontal(|ui| {
-            if ui.button("← Sessions").clicked() {
-                action = Some(Action::BackToSessions);
-            }
-            ui.separator();
-            ui.label(format!("Session #{}", self.session.id));
-            ui.label(format_datetime(self.session.started_at));
-            if self.live.is_some() {
-                ui.label(format_duration(
-                    self.session.started_at,
-                    Some(live::now_millis()),
-                ));
-                if link.is_recording(self.session.id) {
-                    ui.colored_label(egui::Color32::RED, "● Recording");
-                } else {
-                    // A session left open by an agent that crashed looks
-                    // the same in the database until the agent restarts and
-                    // closes it; don't present it as live data.
-                    ui.colored_label(egui::Color32::YELLOW, "● Recording?")
-                        .on_hover_text(
-                            "The agent isn't answering, so this shows only what it has \
-                             written to the database so far (every 10 s by default). If \
-                             the agent stopped unexpectedly, it closes this session the \
-                             next time it starts.",
-                        );
-                }
-            } else {
-                ui.label(format_duration(
-                    self.session.started_at,
-                    self.session.ended_at,
-                ));
-            }
-        });
-
-        ui.horizontal(|ui| {
-            ui.label("Label:");
-            ui.text_edit_singleline(&mut self.label_edit);
-            if ui.button("Save").clicked() {
-                let label = (!self.label_edit.trim().is_empty())
-                    .then(|| self.label_edit.trim().to_string());
-                if let Err(e) = db.rename(self.session.id, label.as_deref()) {
-                    self.status = Some(format!("rename failed: {e:#}"));
-                } else {
-                    self.session.label = label;
-                }
-            }
-            ui.separator();
-            if ui.button("Delete session").clicked() {
-                self.delete_confirm = true;
-            }
-        });
+        if self.header(ui, db, link) {
+            action = Some(Action::BackToSessions);
+        }
         if self.delete_confirm {
             match confirm_delete::show(ui.ctx(), &self.session) {
                 Some(Choice::Delete) => {
                     self.delete_confirm = false;
                     if let Err(e) = db.delete(self.session.id) {
-                        self.status = Some(format!("delete failed: {e:#}"));
+                        self.status = Some(format!("Delete failed: {e:#}"));
                     } else {
                         action = Some(Action::BackToSessions);
                     }
@@ -626,13 +793,11 @@ impl DetailView {
                 None => {}
             }
         }
-
-        if let Some(status) = &self.status {
-            ui.colored_label(egui::Color32::YELLOW, status);
-        }
+        self.messages(ui);
 
         if self.metrics.is_empty() {
-            ui.label(if self.live.is_some() {
+            ui.add_space(12.0);
+            ui.weak(if self.live.is_some() {
                 "Waiting for the first sample…"
             } else {
                 "No samples recorded for this session."
@@ -640,44 +805,347 @@ impl DetailView {
             return action;
         }
 
-        ui.separator();
-        if self.live.is_some() {
-            ui.horizontal(|ui| {
-                if self.follow {
-                    ui.weak(format!(
-                        "Following the last {:.0} minutes as they're recorded. Drag or zoom a \
-                         chart to look back.",
-                        live::FOLLOW_WINDOW_SECS / 60.0
-                    ));
-                } else if ui
-                    .button("▶ Jump to live")
-                    .on_hover_text("Follow the newest data again")
-                    .clicked()
-                {
-                    self.follow = true;
-                }
-            });
-        }
-        self.charts(ui);
+        ui.add_space(10.0);
+        self.summary(ui);
+        ui.add_space(10.0);
+        theme::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            self.chart_controls(ui);
+            ui.add_space(6.0);
+            self.charts(ui);
+        });
+        ui.add_space(10.0);
+        theme::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            self.process_table(ui);
+        });
+        action
+    }
 
-        ui.separator();
+    /// Title, when and how long, and the Actions menu. `true` when the back
+    /// button was clicked.
+    fn header(&mut self, ui: &mut egui::Ui, db: &Db, link: &AgentLink) -> bool {
+        let mut back = false;
+        let trailing = Trailing::new(ui, "session-actions");
+        let mut below = None;
         ui.horizontal(|ui| {
-            if let Some((a, b)) = self.selection {
-                ui.label(format!("Selected: {a:.1}s – {b:.1}s"));
-                if ui.button("Clear selection").clicked() {
-                    self.selection = None;
-                }
+            if ui
+                .add(egui::Button::new(RichText::new("←").size(18.0)).frame(false))
+                .on_hover_text("Back to sessions")
+                .clicked()
+            {
+                back = true;
+            }
+            ui.add_space(4.0);
+            let title_left = ui.cursor().left();
+            ui.vertical(|ui| {
+                self.title(ui, db);
+                // Wrapped, so a narrow window breaks the line rather than
+                // running it off the edge.
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let live = self.live.is_some();
+                    let duration = format_duration(
+                        self.session.started_at,
+                        if live {
+                            Some(live::now_millis())
+                        } else {
+                            self.session.ended_at
+                        },
+                    );
+                    ui.label(theme::caption(format!(
+                        "Session #{}  ·  {}  ·  {duration}",
+                        self.session.id,
+                        format_datetime(self.session.started_at)
+                    )));
+                    if live {
+                        // Not wrapped: the line wraps around it instead, so
+                        // the dot stays with its word.
+                        if link.is_recording(self.session.id) {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new("● Recording").small().color(theme::RECORDING),
+                                )
+                                .extend(),
+                            );
+                        } else {
+                            // A session left open by an agent that crashed
+                            // looks the same in the database until the agent
+                            // restarts and closes it; don't present it as
+                            // live data.
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new("● Recording?").small().color(theme::WARN),
+                                )
+                                .extend(),
+                            )
+                            .on_hover_text(
+                                "The agent isn't answering, so this shows only what it \
+                                     has written to the database so far (every 10 s by \
+                                     default). If the agent stopped unexpectedly, it closes \
+                                     this session the next time it starts.",
+                            );
+                        }
+                    }
+                });
+            });
+            if trailing.fits(ui) {
+                trailing.show_right(ui, |ui| self.actions_menu(ui));
             } else {
-                ui.weak("Drag on the overview strip below the charts to select a time range.");
+                below = Some(title_left);
             }
         });
+        // Under the title, lined up with it.
+        if let Some(left) = below {
+            ui.horizontal(|ui| {
+                ui.add_space(left - ui.cursor().left());
+                trailing.show(ui, |ui| self.actions_menu(ui));
+            });
+        }
+        back
+    }
 
-        ui.separator();
-        self.process_table(ui);
+    /// The session's label as the page title, or the box to type a new one
+    /// while renaming.
+    fn title(&mut self, ui: &mut egui::Ui, db: &Db) {
+        let Some(text) = &mut self.renaming else {
+            let title = match self.session.label.as_deref().map(str::trim) {
+                Some(label) if !label.is_empty() => label.to_string(),
+                _ => format!("Session #{}", self.session.id),
+            };
+            ui.label(RichText::new(title).heading().strong());
+            return;
+        };
+        let mut save = false;
+        let mut cancel = false;
+        ui.horizontal(|ui| {
+            let edit = ui.add(
+                egui::TextEdit::singleline(text)
+                    .hint_text("Label")
+                    .desired_width(320.0)
+                    .font(egui::TextStyle::Heading),
+            );
+            if !edit.has_focus() && !edit.lost_focus() {
+                edit.request_focus();
+            }
+            if edit.lost_focus() {
+                if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    save = true;
+                } else if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    cancel = true;
+                }
+            }
+            save |= ui.button("Save").clicked();
+            cancel |= ui.button("Cancel").clicked();
+        });
+        if save {
+            let label = (!text.trim().is_empty()).then(|| text.trim().to_string());
+            match db.rename(self.session.id, label.as_deref()) {
+                Ok(()) => self.session.label = label,
+                Err(e) => self.status = Some(format!("Rename failed: {e:#}")),
+            }
+            self.renaming = None;
+        } else if cancel {
+            self.renaming = None;
+        }
+    }
 
-        // Export controls aren't drawn here: they live in a bottom panel,
-        // always visible like a status bar; see `app.rs`.
-        action
+    /// Rename, export and delete, out of the way until needed: as a row of
+    /// buttons and a path field they took two lines of every session page.
+    fn actions_menu(&mut self, ui: &mut egui::Ui) {
+        ui.menu_button("Actions", |ui| {
+            if ui.button("Rename").clicked() {
+                self.renaming = Some(self.session.label.clone().unwrap_or_default());
+                ui.close();
+            }
+            ui.separator();
+            if ui
+                .button("Export as CSV")
+                .on_hover_text("One row per sample, for spreadsheets")
+                .clicked()
+            {
+                self.export_status = Some(self.do_export(false));
+                ui.close();
+            }
+            if ui
+                .button("Export as JSON")
+                .on_hover_text("Everything: samples, processes and events")
+                .clicked()
+            {
+                self.export_status = Some(self.do_export(true));
+                ui.close();
+            }
+            ui.separator();
+            if ui
+                .button(RichText::new("Delete session…").color(theme::BAD))
+                .clicked()
+            {
+                self.delete_confirm = true;
+                ui.close();
+            }
+        });
+    }
+
+    /// The last export's result and any failure, under the header.
+    fn messages(&mut self, ui: &mut egui::Ui) {
+        if let Some(status) = &self.status {
+            ui.colored_label(theme::WARN, status);
+        }
+        let mut dismiss = false;
+        match &self.export_status {
+            Some(Ok(path)) => {
+                ui.horizontal(|ui| {
+                    let name = path.file_name().map_or_else(
+                        || path.display().to_string(),
+                        |n| n.to_string_lossy().into(),
+                    );
+                    ui.label(RichText::new(format!("✔ Exported {name}")).color(theme::GOOD))
+                        .on_hover_text(path.display().to_string());
+                    if ui.small_button("Show in folder").clicked() {
+                        reveal(path);
+                    }
+                    dismiss = ui.small_button("✖").on_hover_text("Dismiss").clicked();
+                });
+            }
+            Some(Err(e)) => {
+                ui.horizontal(|ui| {
+                    ui.colored_label(theme::BAD, format!("Export failed: {e}"));
+                    dismiss = ui.small_button("✖").on_hover_text("Dismiss").clicked();
+                });
+            }
+            None => {}
+        }
+        if dismiss {
+            self.export_status = None;
+        }
+    }
+
+    /// The row of headline figures.
+    fn summary(&self, ui: &mut egui::Ui) {
+        let s = Summary::of(&self.chart_data);
+        let dash = || "—".to_string();
+        let pct = |v: Option<f64>| v.map_or_else(dash, format_pct);
+        let pct_color = |v: Option<f64>| v.map_or(theme::TEXT, |v| level_color(v, 70.0, 90.0));
+        let counts = event_counts(self.all_events());
+        let total: usize = counts.iter().map(|(_, n)| n).sum();
+        let stat = |caption, value, color, hint: &str| Stat {
+            caption,
+            value,
+            color,
+            hint: hint.to_string(),
+        };
+        let mut stats = vec![
+            stat("Average CPU", pct(s.avg_cpu), pct_color(s.avg_cpu), ""),
+            stat("Peak CPU", pct(s.peak_cpu), pct_color(s.peak_cpu), ""),
+            stat(
+                "Peak memory",
+                pct(s.peak_mem),
+                pct_color(s.peak_mem),
+                "Of total memory",
+            ),
+            stat(
+                "Peak disk",
+                s.peak_disk.map_or_else(dash, format_rate),
+                theme::TEXT,
+                "Read and write together",
+            ),
+            stat(
+                "Peak network",
+                s.peak_net.map_or_else(dash, format_rate),
+                theme::TEXT,
+                "Received and sent together",
+            ),
+        ];
+        if let Some(t) = s.peak_temp {
+            stats.push(stat(
+                "Peak temperature",
+                format_celsius(t),
+                level_color(t, 75.0, 85.0),
+                "Hottest sensor that read more than one value",
+            ));
+        }
+        let events_hint = if total == 0 {
+            "No stalls, spikes, throttling or Event Log entries".to_string()
+        } else {
+            let lines: Vec<String> = counts
+                .iter()
+                .map(|(kind, n)| format!("{n} × {}", event_label(kind)))
+                .collect();
+            format!(
+                "{}\nMarked on the charts as vertical lines",
+                lines.join("\n")
+            )
+        };
+        stats.push(Stat {
+            caption: "Events",
+            value: total.to_string(),
+            color: if total > 0 { theme::WARN } else { theme::TEXT },
+            hint: events_hint,
+        });
+        stat_tiles(ui, &stats);
+    }
+
+    /// The chart toggles, and while live, following or "Jump to live".
+    fn chart_controls(&mut self, ui: &mut egui::Ui) {
+        let id = shown_charts_id();
+        let mut shown: ShownCharts = ui.data(|d| d.get_temp(id)).unwrap_or(DEFAULT_SHOWN);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            for kind in CHARTS {
+                let on = &mut shown[kind.index()];
+                match kind.unavailable(&self.chart_data) {
+                    Some(why) => {
+                        ui.add_enabled(false, egui::Button::new(kind.title()).selected(false))
+                            .on_disabled_hover_text(why);
+                    }
+                    None => {
+                        if ui
+                            .add(egui::Button::new(kind.title()).selected(*on))
+                            .on_hover_text(kind.hint())
+                            .clicked()
+                        {
+                            *on = !*on;
+                        }
+                    }
+                }
+            }
+            // What the vertical lines on the charts are, for the kinds this
+            // session has.
+            let counts = event_counts(self.all_events());
+            if !counts.is_empty() {
+                ui.add_space(10.0);
+                for (kind, _) in &counts {
+                    // One group, so a wrap can't split the mark from its name.
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        ui.label(RichText::new("┃").color(event_color(kind)));
+                        ui.label(theme::caption(event_label(kind)));
+                    });
+                }
+            }
+            if self.live.is_some() {
+                let trailing = Trailing::new(ui, "follow-state");
+                if !trailing.fits(ui) {
+                    ui.end_row();
+                }
+                trailing.show_right(ui, |ui| {
+                    if self.follow {
+                        ui.label(theme::caption(format!(
+                            "Following the last {:.0} minutes",
+                            live::FOLLOW_WINDOW_SECS / 60.0
+                        )))
+                        .on_hover_text("Drag or zoom a chart to look back");
+                    } else if ui
+                        .button("▶ Jump to live")
+                        .on_hover_text("Follow the newest data again")
+                        .clicked()
+                    {
+                        self.follow = true;
+                    }
+                });
+            }
+        });
+        ui.data_mut(|d| d.insert_temp(id, shown));
     }
 
     fn charts(&mut self, ui: &mut egui::Ui) {
@@ -689,6 +1157,9 @@ impl DetailView {
         let reset = std::mem::take(&mut self.reset_bounds);
         let from_x = follow_x.map(|(lo, _)| lo);
 
+        let shown: ShownCharts = ui
+            .data(|d| d.get_temp(shown_charts_id()))
+            .unwrap_or(DEFAULT_SHOWN);
         let session_id = self.session.id;
         let link_group = egui::Id::unique(("ghostperf-link", session_id));
         // Field by field rather than `all_events()`, which would borrow all
@@ -700,6 +1171,13 @@ impl DetailView {
             .collect();
         let data = &self.chart_data;
         let x_of = |ts: i64| data.x_of(ts);
+        let kinds: Vec<ChartKind> = CHARTS
+            .into_iter()
+            .filter(|k| shown[k.index()] && k.unavailable(data).is_none())
+            .collect();
+        if kinds.is_empty() {
+            ui.weak("Pick a chart above.");
+        }
 
         // Hover text for memory and CPU speed comes from arrays aligned with
         // their points, so those are cut at the same index.
@@ -730,213 +1208,210 @@ impl DetailView {
                 plot_ui.set_plot_bounds_x(lo..=hi);
             }
             for e in &events {
-                plot_ui.vline(VLine::new(e.kind.clone(), x_of(e.ts)).color(event_color(&e.kind)));
+                plot_ui.vline(
+                    VLine::new(e.kind.clone(), x_of(e.ts))
+                        .color(event_color(&e.kind).gamma_multiply(0.85))
+                        .width(1.0),
+                );
             }
         };
         let event_kinds: Vec<String> = events.iter().map(|e| e.kind.clone()).collect();
 
-        // Everything the stacked charts share. Scroll-wheel is left to the
-        // page's outer ScrollArea, not the individual plots: this whole view
-        // can be taller than the window, and a plot capturing the wheel while
-        // the user scrolls past it pans the plot into a nonsensical range
+        // Everything the stacked charts share. No legends: each chart's
+        // header names its lines, and egui_plot's legend box sat over the
+        // newest data. Time labels only under the last chart, since they
+        // move together. Scroll-wheel is left to the page's outer
+        // ScrollArea, not the individual plots: this whole view can be
+        // taller than the window, and a plot capturing the wheel while the
+        // user scrolls past it pans the plot into a nonsensical range
         // instead of scrolling the page. Left-drag-to-pan and
         // right-drag-to-box-zoom (both on by default) still cover "zoom/pan
         // on charts" without the wheel.
-        let chart = |id: &'static str, fmt: fn(f64) -> String| {
+        let last = kinds.last().copied();
+        let chart = |kind: ChartKind, fmt: fn(f64) -> String| {
             let event_kinds = event_kinds.clone();
-            let plot = Plot::new((id, session_id));
+            let plot = Plot::new((kind.title(), session_id));
             let plot = if reset { plot.reset() } else { plot };
             plot.height(PLOT_HEIGHT)
                 .allow_scroll(false)
-                .legend(Legend::default())
+                .show_background(false)
+                .show_axes([Some(kind) == last, true])
+                .show_grid([false, true])
+                .grid_color(theme::GRID)
+                .grid_spacing(egui::Rangef::new(14.0, 120.0))
                 .link_axis(link_group, [true, false])
                 .link_cursor(link_group, [true, false])
                 .y_axis_min_width(Y_AXIS_WIDTH)
                 .y_axis_formatter(move |mark, _range| fmt(mark.value))
+                .x_axis_formatter(|mark, _range| format!("{:.0} s", mark.value))
                 .y_grid_spacer(egui_plot::uniform_grid_spacer(nice_grid_steps))
+                .include_y(0.0)
                 .label_formatter(move |pos| hover_label(pos, fmt, &event_kinds))
         };
 
-        // The "Per core" legend entry's state is kept here (`show_cores`),
-        // not left to egui_plot: its memory of hidden entries starts empty
-        // (everything shown) and is wiped by `reset`, which ends a followed
-        // session. So the legend is handed the hidden set every frame, the
-        // rest of it taken from egui_plot's memory so the user's other
-        // choices stay, and a click on the entry is read back afterwards.
-        let cpu_plot_id = egui::Id::unique(("ghostperf-cpu", session_id));
-        let per_core_id = egui_plot::ItemId::new(PER_CORE_SERIES);
-        let mut hidden = egui_plot::PlotMemory::load(ui.ctx(), cpu_plot_id)
-            .map(|m| m.hidden_items)
-            .unwrap_or_default();
-        if self.show_cores {
-            hidden.remove(&per_core_id);
-        } else {
-            hidden.insert(per_core_id);
-        }
-        let show_cores = self.show_cores;
-        let cpu_kinds = event_kinds.clone();
-        titled(ui, "CPU", CPU_HINT, PLOT_HEIGHT, |ui| {
-            watch(
-                chart("cpu", format_pct)
-                    .id(cpu_plot_id)
-                    .legend(Legend::default().hidden_items(hidden))
-                    .label_formatter(move |pos| cpu_hover_label(pos, &data.cores, &cpu_kinds))
-                    .show(ui, |plot_ui| {
-                        // Before the total, so it's drawn on top of them.
-                        if show_cores {
-                            for core in &data.cores {
-                                plot_ui.line(
-                                    Line::new(PER_CORE_SERIES, visible(core, from_x))
-                                        .color(PER_CORE_COLOR)
-                                        .width(1.0),
-                                );
-                            }
-                        } else if !data.cores.is_empty() {
-                            // Only the legend entry to tick, nothing drawn.
-                            // Handing egui_plot the real lines to hide would
-                            // draw them for a frame whenever its memory of
-                            // hidden entries is empty: when the chart first
-                            // shows, and on `reset`. A line with no points
-                            // gets no legend entry, so this is one point of
-                            // the total's own line (no change to the axes),
-                            // drawn zero wide.
-                            let cpu = visible(&data.cpu, from_x);
-                            plot_ui.line(
-                                Line::new(PER_CORE_SERIES, &cpu[..cpu.len().min(1)])
-                                    .color(PER_CORE_COLOR)
-                                    .width(0.0)
-                                    .allow_hover(false),
-                            );
+        let mut show_cores = self.show_cores;
+        for (i, &kind) in kinds.iter().enumerate() {
+            if i > 0 {
+                ui.add_space(8.0);
+            }
+            match kind {
+                ChartKind::Cpu => {
+                    chart_header(ui, kind, &[], |ui| {
+                        if !data.cores.is_empty() {
+                            ui.checkbox(&mut show_cores, theme::caption("Per core"))
+                                .on_hover_text("A line for each logical processor");
                         }
-                        plot_ui.line(Line::new("CPU", visible(&data.cpu, from_x)));
+                    });
+                    let cpu_kinds = event_kinds.clone();
+                    watch(
+                        chart(kind, format_pct)
+                            .include_y(100.0)
+                            .y_grid_spacer(percent_grid)
+                            .y_axis_formatter(percent_axis_label)
+                            .label_formatter(move |pos| {
+                                cpu_hover_label(pos, &data.cores, &cpu_kinds)
+                            })
+                            .show(ui, |plot_ui| {
+                                // Before the total, so it's drawn on top.
+                                if show_cores {
+                                    for core in &data.cores {
+                                        plot_ui.line(
+                                            Line::new(PER_CORE_SERIES, visible(core, from_x))
+                                                .color(PER_CORE_COLOR)
+                                                .width(1.0),
+                                        );
+                                    }
+                                }
+                                plot_ui.line(main_line(
+                                    "CPU",
+                                    visible(&data.cpu, from_x),
+                                    !show_cores,
+                                ));
+                                add_events(plot_ui);
+                            }),
+                    );
+                }
+                ChartKind::Memory => {
+                    chart_header(ui, kind, &[], |_| {});
+                    let mem_kinds = event_kinds.clone();
+                    watch(
+                        chart(kind, format_pct)
+                            .include_y(100.0)
+                            .y_grid_spacer(percent_grid)
+                            .y_axis_formatter(percent_axis_label)
+                            .label_formatter(move |pos| mem_hover_label(pos, mem_mb, &mem_kinds))
+                            .show(ui, |plot_ui| {
+                                plot_ui.line(main_line(MEM_SERIES, mem_points, true));
+                                add_events(plot_ui);
+                            }),
+                    );
+                }
+                ChartKind::Disk => {
+                    chart_header(
+                        ui,
+                        kind,
+                        &[("Read", theme::ACCENT), ("Write", theme::SECOND)],
+                        |_| {},
+                    );
+                    watch(chart(kind, format_rate).show(ui, |plot_ui| {
+                        plot_ui.line(main_line("Read", visible(&data.disk_read, from_x), false));
+                        plot_ui.line(second_line("Write", visible(&data.disk_write, from_x)));
                         add_events(plot_ui);
-                    }),
-            );
-        });
-        // Without per-core figures there was no entry to click, and its
-        // absence from the hidden set mustn't read as "ticked".
-        if !data.cores.is_empty() {
-            if let Some(memory) = egui_plot::PlotMemory::load(ui.ctx(), cpu_plot_id) {
-                self.show_cores = !memory.hidden_items.contains(&per_core_id);
-            }
-        }
-        if data.perf.is_empty() {
-            unavailable(
-                ui,
-                "CPU speed",
-                CPU_PERF_HINT,
-                "Not available: Windows' processor performance counters couldn't be read, \
-                 or this session was recorded before GhostPerf recorded them.",
-            );
-        } else {
-            let perf_kinds = event_kinds.clone();
-            titled(ui, "CPU speed", CPU_PERF_HINT, PLOT_HEIGHT, |ui| {
-                watch(
-                    chart("cpu_perf", format_pct)
-                        .label_formatter(move |pos| {
-                            perf_hover_label(pos, perf_freq_mhz, &perf_kinds)
+                    }));
+                }
+                ChartKind::Network => {
+                    chart_header(
+                        ui,
+                        kind,
+                        &[("Received", theme::ACCENT), ("Sent", theme::SECOND)],
+                        |_| {},
+                    );
+                    watch(chart(kind, format_rate).show(ui, |plot_ui| {
+                        plot_ui.line(main_line("Received", visible(&data.net_rx, from_x), false));
+                        plot_ui.line(second_line("Sent", visible(&data.net_tx, from_x)));
+                        add_events(plot_ui);
+                    }));
+                }
+                ChartKind::CpuSpeed => {
+                    chart_header(
+                        ui,
+                        kind,
+                        &[(PERF_SERIES, theme::ACCENT), ("Limit", theme::SECOND)],
+                        |_| {},
+                    );
+                    let perf_kinds = event_kinds.clone();
+                    watch(
+                        chart(kind, format_pct)
+                            .include_y(100.0)
+                            .y_grid_spacer(percent_grid)
+                            .y_axis_formatter(percent_axis_label)
+                            .label_formatter(move |pos| {
+                                perf_hover_label(pos, perf_freq_mhz, &perf_kinds)
+                            })
+                            .show(ui, |plot_ui| {
+                                plot_ui.line(main_line(PERF_SERIES, perf_points, false));
+                                plot_ui.line(second_line("Limit", visible(&data.limit, from_x)));
+                                add_events(plot_ui);
+                            }),
+                    );
+                }
+                ChartKind::DiskQueue => {
+                    chart_header(ui, kind, &[], |_| {});
+                    watch(chart(kind, format_queue).show(ui, |plot_ui| {
+                        plot_ui.line(main_line(
+                            "Disk queue",
+                            visible(&data.disk_queue, from_x),
+                            true,
+                        ));
+                        add_events(plot_ui);
+                    }));
+                }
+                ChartKind::Temperature => {
+                    let keys: Vec<(&str, Color32)> = data
+                        .temps
+                        .lines
+                        .iter()
+                        .enumerate()
+                        .map(|(i, (sensor, ..))| {
+                            (sensor.as_str(), theme::SERIES[i % theme::SERIES.len()])
                         })
-                        .show(ui, |plot_ui| {
-                            plot_ui.line(Line::new(PERF_SERIES, perf_points));
-                            plot_ui.line(Line::new("Limit", visible(&data.limit, from_x)));
-                            add_events(plot_ui);
-                        }),
-                );
-            });
-        }
-        let mem_kinds = event_kinds.clone();
-        titled(
-            ui,
-            "Memory",
-            "Memory in use, as a percentage of total (absolute figures on hover)",
-            PLOT_HEIGHT,
-            |ui| {
-                watch(
-                    chart("mem", format_pct)
-                        .label_formatter(move |pos| mem_hover_label(pos, mem_mb, &mem_kinds))
-                        .show(ui, |plot_ui| {
-                            plot_ui.line(Line::new(MEM_SERIES, mem_points));
-                            add_events(plot_ui);
-                        }),
-                );
-            },
-        );
-        titled(
-            ui,
-            "Disk I/O",
-            "Bytes read and written per second, all processes",
-            PLOT_HEIGHT,
-            |ui| {
-                watch(chart("disk", format_rate).show(ui, |plot_ui| {
-                    plot_ui.line(Line::new("Disk read", visible(&data.disk_read, from_x)));
-                    plot_ui.line(Line::new("Disk write", visible(&data.disk_write, from_x)));
-                    add_events(plot_ui);
-                }));
-            },
-        );
-        // Sessions recorded before the queue length existed (or on a machine
-        // without the counter) have none, and an empty chart would only
-        // look like a recording fault.
-        if !data.disk_queue.is_empty() {
-            titled(ui, "Disk queue", DISK_QUEUE_HINT, PLOT_HEIGHT, |ui| {
-                watch(chart("disk_queue", format_queue).show(ui, |plot_ui| {
-                    plot_ui.line(Line::new("Disk queue", visible(&data.disk_queue, from_x)));
-                    add_events(plot_ui);
-                }));
-            });
-        }
-        titled(
-            ui,
-            "Network",
-            "Bytes received (rx) and sent (tx) per second, all adapters",
-            PLOT_HEIGHT,
-            |ui| {
-                watch(chart("net", format_rate).show(ui, |plot_ui| {
-                    plot_ui.line(Line::new("Net rx", visible(&data.net_rx, from_x)));
-                    plot_ui.line(Line::new("Net tx", visible(&data.net_tx, from_x)));
-                    add_events(plot_ui);
-                }));
-            },
-        );
-        if data.temps.lines.is_empty() {
-            unavailable(
-                ui,
-                "Temperature",
-                TEMP_HINT,
-                "Not available: no temperature sensor was readable while this session \
-                 recorded, or it was recorded before GhostPerf recorded temperatures.",
-            );
-        } else {
-            titled(ui, "Temperature", TEMP_HINT, PLOT_HEIGHT, |ui| {
-                watch(chart("temp", format_celsius).show(ui, |plot_ui| {
-                    for (sensor, _, points) in &data.temps.lines {
-                        plot_ui.line(Line::new(sensor.clone(), visible(points, from_x)));
+                        .collect();
+                    chart_header(ui, kind, &keys, |_| {});
+                    watch(
+                        chart(kind, format_celsius)
+                            .auto_bounds(true)
+                            .show(ui, |plot_ui| {
+                                for (i, (sensor, _, points)) in data.temps.lines.iter().enumerate()
+                                {
+                                    plot_ui.line(
+                                        Line::new(sensor.clone(), visible(points, from_x))
+                                            .color(theme::SERIES[i % theme::SERIES.len()])
+                                            .width(1.5),
+                                    );
+                                }
+                                add_events(plot_ui);
+                            }),
+                    );
+                    for (sensor, value) in &constant_sensors {
+                        ui.label(theme::caption(format!(
+                            "{sensor} read {value:.2} °C for the whole session: probably a \
+                             fixed value from the firmware, not a real sensor."
+                        )));
                     }
-                    add_events(plot_ui);
-                }));
-            });
-            // Under the chart, lined up with the plot area rather than the
-            // title or the axis labels.
-            for (sensor, value) in &constant_sensors {
-                ui.horizontal(|ui| {
-                    ui.add_space(TITLE_WIDTH + ui.spacing().item_spacing.x + Y_AXIS_WIDTH);
-                    ui.weak(format!(
-                        "{sensor} read {value:.2} °C for the whole session: probably a fixed \
-                         value from the firmware, not a real sensor."
-                    ));
-                });
+                }
             }
         }
+        self.show_cores = show_cores;
         if let Some(range) = moved.get() {
             log::info!("chart moved to {range:?}; no longer following");
             self.follow = false;
             self.restore_x = Some(range);
         }
 
-        // Overview/selector strip: drag is reserved entirely for brush
-        // selection (see `drag_start`/`selection`), so pan/zoom/box-zoom are
-        // all disabled here — the charts above already provide those via
-        // their native egui_plot interactions.
+        // Timeline strip: drag is reserved entirely for brush selection (see
+        // `drag_start`/`selection`), so pan/zoom/box-zoom are all disabled
+        // here — the charts above already provide those via their native
+        // egui_plot interactions.
         //
         // Deliberately *not* in `link_group`: it's the whole-session map you
         // brush-select on, so it must keep showing the whole session while
@@ -946,21 +1421,31 @@ impl DetailView {
         // the charts', purely so its x positions line up with theirs. It
         // isn't pinned by follow mode either, so a live session's strip keeps
         // growing with it.
-        titled(
+        ui.add_space(10.0);
+        // Wrapped: on one line, the hint set the card's width, and a narrow
+        // window cut off the card's right side.
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Timeline").strong());
+            match self.selection {
+                Some((a, b)) => {
+                    ui.label(theme::caption(format!("Selected {a:.1} s – {b:.1} s")));
+                    if ui.small_button("Clear").clicked() {
+                        self.selection = None;
+                    }
+                }
+                None => {
+                    ui.label(theme::caption(
+                        "Drag across it to see which processes were busy then",
+                    ));
+                }
+            }
+        });
+        timeline(
             ui,
-            "Select",
-            "CPU over the whole session. Drag here to select a time range for the \
-             per-process table; double-click to clear it.",
-            OVERVIEW_HEIGHT,
-            |ui| {
-                overview(
-                    ui,
-                    session_id,
-                    &data.cpu,
-                    &mut self.selection,
-                    &mut self.drag_start,
-                )
-            },
+            session_id,
+            &data.cpu,
+            &mut self.selection,
+            &mut self.drag_start,
         );
     }
 
@@ -991,123 +1476,120 @@ impl DetailView {
     }
 
     fn process_table(&mut self, ui: &mut egui::Ui) {
+        let selection = self.selection;
+        let mut show_all = self.show_all_processes;
         let procs = self.process_rows();
+        let total = procs.len();
+        let procs = if show_all {
+            procs
+        } else {
+            &procs[..total.min(PROCESS_ROWS_SHOWN)]
+        };
 
-        ui.label("Per-process breakdown (CPU normalized to whole-machine scale):");
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Processes").strong()).on_hover_text(
+                "The busiest processes the agent recorded, by peak CPU. CPU is a share of \
+                 the whole machine, so 100% is every core busy.",
+            );
+            ui.label(theme::caption(match selection {
+                Some((a, b)) => format!("{a:.1} s – {b:.1} s"),
+                None => "whole session".to_string(),
+            }));
+        });
+        if total == 0 {
+            ui.weak("No process figures in this range.");
+            return;
+        }
+        ui.add_space(4.0);
+        let num = egui::Layout::right_to_left(egui::Align::Center);
         egui_extras::TableBuilder::new(ui)
             .striped(true)
-            .column(egui_extras::Column::auto().at_least(60.0))
-            .column(egui_extras::Column::remainder().at_least(150.0))
-            .column(egui_extras::Column::auto().at_least(80.0))
-            .column(egui_extras::Column::auto().at_least(80.0))
-            .column(egui_extras::Column::auto().at_least(90.0))
-            .column(egui_extras::Column::auto().at_least(70.0))
-            .column(egui_extras::Column::auto().at_least(70.0))
-            .header(20.0, |mut header| {
-                for label in [
-                    "PID", "Name", "Avg CPU", "Peak CPU", "Peak Mem", "Handles", "Threads",
-                ] {
+            .vscroll(false)
+            .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+            .column(egui_extras::Column::remainder().at_least(180.0))
+            .column(egui_extras::Column::exact(90.0))
+            .column(egui_extras::Column::exact(90.0))
+            .column(egui_extras::Column::exact(110.0))
+            .column(egui_extras::Column::exact(80.0))
+            .column(egui_extras::Column::exact(80.0))
+            .column(egui_extras::Column::exact(80.0))
+            .header(22.0, |mut header| {
+                for (i, label) in [
+                    "Name",
+                    "Avg CPU",
+                    "Peak CPU",
+                    "Peak memory",
+                    "Handles",
+                    "Threads",
+                    "PID",
+                ]
+                .into_iter()
+                .enumerate()
+                {
                     header.col(|ui| {
-                        ui.strong(label);
+                        let text = theme::caption(label);
+                        if i == 0 {
+                            ui.label(text);
+                        } else {
+                            ui.with_layout(num, |ui| ui.label(text));
+                        }
                     });
                 }
             })
             .body(|mut body| {
                 for p in procs {
-                    body.row(20.0, |mut tr| {
+                    body.row(24.0, |mut tr| {
+                        let cell = |tr: &mut egui_extras::TableRow, text: String| {
+                            tr.col(|ui| {
+                                ui.with_layout(num, |ui| ui.label(text));
+                            });
+                        };
                         tr.col(|ui| {
-                            ui.label(p.pid.to_string());
+                            ui.add(egui::Label::new(&p.name).truncate());
                         });
+                        cell(&mut tr, format!("{:.1}%", p.avg_cpu_pct));
+                        cell(&mut tr, format!("{:.1}%", p.peak_cpu_pct));
+                        cell(&mut tr, format!("{:.0} MB", p.peak_mem_mb));
+                        cell(
+                            &mut tr,
+                            p.peak_handle_count
+                                .map_or_else(|| "—".into(), |v| v.to_string()),
+                        );
+                        cell(
+                            &mut tr,
+                            p.peak_thread_count
+                                .map_or_else(|| "—".into(), |v| v.to_string()),
+                        );
                         tr.col(|ui| {
-                            ui.label(&p.name);
-                        });
-                        tr.col(|ui| {
-                            ui.label(format!("{:.1}%", p.avg_cpu_pct));
-                        });
-                        tr.col(|ui| {
-                            ui.label(format!("{:.1}%", p.peak_cpu_pct));
-                        });
-                        tr.col(|ui| {
-                            ui.label(format!("{:.0} MB", p.peak_mem_mb));
-                        });
-                        tr.col(|ui| {
-                            ui.label(
-                                p.peak_handle_count
-                                    .map_or_else(|| "—".into(), |v| v.to_string()),
-                            );
-                        });
-                        tr.col(|ui| {
-                            ui.label(
-                                p.peak_thread_count
-                                    .map_or_else(|| "—".into(), |v| v.to_string()),
-                            );
+                            ui.with_layout(num, |ui| {
+                                ui.label(theme::caption(p.pid.to_string()));
+                            });
                         });
                     });
                 }
             });
+        if total > PROCESS_ROWS_SHOWN {
+            ui.add_space(4.0);
+            let label = if show_all {
+                "Show fewer".to_string()
+            } else {
+                format!("Show all {total}")
+            };
+            if ui.small_button(label).clicked() {
+                show_all = !show_all;
+            }
+        }
+        self.show_all_processes = show_all;
     }
 
-    /// The export bar. Drawn by `app.rs` in a bottom panel outside the page's
-    /// ScrollArea, so it's always on screen like a status bar. At the end of
-    /// the scrolling page it was only reachable by scrolling past every
-    /// chart and the whole process table.
-    pub fn export_controls(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.label("Export to:");
-            ui.add(egui::TextEdit::singleline(&mut self.export_path).desired_width(480.0));
-            let was_json = self.export_as_json;
-            ui.radio_value(&mut self.export_as_json, false, "CSV");
-            ui.radio_value(&mut self.export_as_json, true, "JSON");
-            if self.export_as_json != was_json {
-                self.export_path = export::path_for_format(&self.export_path, self.export_as_json);
-                self.export_status = None;
-            }
-            if ui.button("Export").clicked() {
-                self.export_status = Some(self.do_export());
-            }
-            // In this same row, right of the button, so the bar keeps one
-            // fixed height. The message used to go in the page's top status
-            // line, which was off-screen when you clicked and pushed the
-            // whole page down ~30 px under the cursor. Kept short (file name
-            // only, truncated if needed) so it fits; the full path or error
-            // is on hover.
-            match &self.export_status {
-                Some(Ok(path)) => {
-                    let name = std::path::Path::new(path)
-                        .file_name()
-                        .map_or_else(|| path.clone(), |n| n.to_string_lossy().into_owned());
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(format!("✔ Saved {name}"))
-                                .color(egui::Color32::LIGHT_GREEN),
-                        )
-                        .truncate(),
-                    )
-                    .on_hover_text(path);
-                }
-                Some(Err(e)) => {
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(format!("Export failed: {e}"))
-                                .color(egui::Color32::RED),
-                        )
-                        .truncate(),
-                    )
-                    .on_hover_text(e);
-                }
-                None => {}
-            }
-        });
-    }
-
-    fn do_export(&self) -> Result<String, String> {
-        let path = std::path::Path::new(&self.export_path);
+    fn do_export(&self, json: bool) -> Result<std::path::PathBuf, String> {
+        let path = export::default_path(&agent_config::data_dir(), self.session.id, json);
         let result = (|| -> anyhow::Result<()> {
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            let file = std::fs::File::create(path)?;
-            if self.export_as_json {
+            let file = std::fs::File::create(&path)?;
+            if json {
                 // What's on screen, so while live also the events the agent
                 // hasn't written yet.
                 let events: Vec<Event> = self.all_events().cloned().collect();
@@ -1120,7 +1602,7 @@ impl DetailView {
         match result {
             Ok(()) => {
                 log::info!("exported session {} to {}", self.session.id, path.display());
-                Ok(path.display().to_string())
+                Ok(path)
             }
             Err(e) => {
                 log::error!(
@@ -1186,9 +1668,9 @@ mod tests {
         };
         assert_eq!(
             mem_hover_label(&pos, &mem_mb, &[]).as_deref(),
-            Some("Mem used: 35% (22848 MB of 65329 MB)\n17.4 s")
+            Some("Memory: 35% (22848 MB of 65329 MB)\n17.4 s")
         );
-        // Event markers on the memory chart still hover as name + time.
+        // Event markers on the memory chart hover as what happened + time.
         let kinds = vec!["mem_spike".to_string()];
         let pos = HoverPosition::NearDataPoint {
             plot_name: "mem_spike",
@@ -1197,7 +1679,7 @@ mod tests {
         };
         assert_eq!(
             mem_hover_label(&pos, &mem_mb, &kinds).as_deref(),
-            Some("mem_spike\n3.0 s")
+            Some("Memory spike\n3.0 s")
         );
     }
 
@@ -1236,16 +1718,6 @@ mod tests {
         );
     }
 
-    /// The legend's hidden set is keyed by item id, and the CPU chart hides
-    /// the per-core lines by putting `ItemId::new(PER_CORE_SERIES)` in it:
-    /// that only works while a line's id is its name's.
-    #[test]
-    fn a_line_is_identified_by_its_name() {
-        use egui_plot::PlotItem;
-        let line = Line::new(PER_CORE_SERIES, &[] as &[PlotPoint]);
-        assert_eq!(PlotItem::id(&line), egui_plot::ItemId::new(PER_CORE_SERIES));
-    }
-
     #[test]
     fn cpu_performance_hover_shows_the_clock() {
         let freqs = [3600.0, 3850.1];
@@ -1271,7 +1743,7 @@ mod tests {
     }
 
     #[test]
-    fn event_markers_hover_with_name_and_time_only() {
+    fn event_markers_hover_with_what_and_when_only() {
         let kinds = vec!["cpu_spike".to_string()];
         let pos = HoverPosition::NearDataPoint {
             plot_name: "cpu_spike",
@@ -1280,16 +1752,29 @@ mod tests {
         };
         assert_eq!(
             hover_label(&pos, format_pct, &kinds).as_deref(),
-            Some("cpu_spike\n17.4 s")
+            Some("CPU spike\n17.4 s")
         );
         let pos = HoverPosition::NearDataPoint {
-            plot_name: "Disk read",
+            plot_name: "Read",
             position: egui_plot::PlotPoint::new(16.0, 21_700_000.0),
             index: 3,
         };
         assert_eq!(
             hover_label(&pos, format_rate, &kinds).as_deref(),
-            Some("Disk read: 22 MB/s\n16.0 s")
+            Some("Read: 22 MB/s\n16.0 s")
         );
+    }
+
+    #[test]
+    fn four_charts_on_by_default_and_unrecorded_ones_say_why() {
+        let shown: Vec<&str> = CHARTS
+            .iter()
+            .filter(|k| DEFAULT_SHOWN[k.index()])
+            .map(|k| k.title())
+            .collect();
+        assert_eq!(shown, ["CPU", "Memory", "Disk", "Network"]);
+        let empty = ChartData::new(0, &[]);
+        assert!(ChartKind::Temperature.unavailable(&empty).is_some());
+        assert!(ChartKind::Cpu.unavailable(&empty).is_none());
     }
 }
