@@ -1,7 +1,8 @@
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::core::CoreMsg;
 use crate::now_millis;
@@ -11,7 +12,15 @@ use crate::telemetry::Telemetry;
 /// clients' 2 s read timeout (`agent_config::send_command`), so a slow
 /// sample interval (up to a minute) shows as an unchanged reply, after which
 /// the client asks again, rather than as a failed request.
-const LIVE_MAX_WAIT: std::time::Duration = std::time::Duration::from_millis(1500);
+const LIVE_MAX_WAIT: Duration = Duration::from_millis(1500);
+
+/// Server-side socket read/write timeout so a client that connects and never
+/// finishes sending a command line cannot pin a handler thread forever.
+const CONN_IO_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Maximum accepted command line length (bytes). Any valid command (`start
+/// <label>`, `tail <ts>`, etc.) is well under this; rejects unbounded input.
+const MAX_COMMAND_LINE_BYTES: usize = 4096;
 
 /// Binds the loopback-only control socket on an OS-assigned free port (see
 /// `agent_config::control_port` for why the port isn't fixed). Kept
@@ -46,13 +55,35 @@ pub fn serve(listener: TcpListener, core_tx: Sender<CoreMsg>, telemetry: Arc<Tel
 }
 
 fn handle_connection(
-    mut stream: TcpStream,
+    stream: TcpStream,
     core_tx: Sender<CoreMsg>,
     telemetry: Arc<Telemetry>,
 ) -> anyhow::Result<()> {
-    let mut reader = BufReader::new(stream.try_clone()?);
+    handle_connection_with_timeout(stream, core_tx, telemetry, CONN_IO_TIMEOUT)
+}
+
+fn handle_connection_with_timeout(
+    mut stream: TcpStream,
+    core_tx: Sender<CoreMsg>,
+    telemetry: Arc<Telemetry>,
+    timeout: Duration,
+) -> anyhow::Result<()> {
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+
+    let mut reader = BufReader::new(stream.try_clone()?).take((MAX_COMMAND_LINE_BYTES + 1) as u64);
     let mut line = String::new();
-    reader.read_line(&mut line)?;
+    let n = reader.read_line(&mut line)?;
+    if n == 0 {
+        return Ok(());
+    }
+    if n > MAX_COMMAND_LINE_BYTES && !line.ends_with('\n') {
+        writeln!(
+            stream,
+            "ERR command line too long (max {MAX_COMMAND_LINE_BYTES} bytes)"
+        )?;
+        return Ok(());
+    }
     let line = line.trim();
 
     let response = dispatch(line, &core_tx, &telemetry);
@@ -372,5 +403,55 @@ mod tests {
             dispatch("nonsense", &core_tx, &telemetry),
             "ERR unknown command 'nonsense'"
         );
+    }
+
+    #[test]
+    fn silent_client_times_out_instead_of_hanging_handler() {
+        let listener = bind().unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (core_tx, _core_rx) = channel();
+        let telemetry = Arc::new(Telemetry::new());
+
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            handle_connection_with_timeout(stream, core_tx, telemetry, Duration::from_millis(100))
+        });
+
+        // Connect and hold the socket open without sending a newline.
+        let _client = TcpStream::connect(addr).unwrap();
+        let start = std::time::Instant::now();
+        let result = server.join().unwrap();
+        assert!(result.is_err(), "expected read timeout error");
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "timeout took too long: {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn oversized_command_line_is_rejected() {
+        let listener = bind().unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (core_tx, _core_rx) = channel();
+        let telemetry = Arc::new(Telemetry::new());
+
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            handle_connection_with_timeout(stream, core_tx, telemetry, Duration::from_secs(2))
+        });
+
+        let mut client = TcpStream::connect(addr).unwrap();
+        let payload = "a".repeat(MAX_COMMAND_LINE_BYTES + 128);
+        client.write_all(payload.as_bytes()).unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+
+        let mut reply = String::new();
+        BufReader::new(client).read_line(&mut reply).unwrap();
+        assert!(
+            reply.starts_with("ERR command line too long"),
+            "unexpected reply: {reply:?}"
+        );
+        server.join().unwrap().unwrap();
     }
 }
