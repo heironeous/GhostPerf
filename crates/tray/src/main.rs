@@ -14,6 +14,7 @@ mod welcome;
 
 use std::time::Duration;
 
+use anyhow::Context;
 use sysinfo::System;
 use tao::event::Event;
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
@@ -106,6 +107,18 @@ fn main() {
 }
 
 fn run() -> anyhow::Result<()> {
+    // Only one tray icon per data folder: launching a second copy exits
+    // cleanly instead of creating a duplicate icon polling the same agent.
+    let lock_path = agent_config::data_dir().join("tray.lock");
+    let Some(instance_lock) = agent_config::acquire_instance_lock(&lock_path)
+        .with_context(|| format!("failed to open instance lock {}", lock_path.display()))?
+    else {
+        log::info!(
+            "another tray instance is already running ({}); exiting",
+            lock_path.display()
+        );
+        return Ok(());
+    };
     // Re-read on every use, never cached: the agent picks a new port each
     // time it starts, including every crash-relaunch below.
     let port_file = agent_config::port_file_path();
@@ -197,6 +210,7 @@ fn run() -> anyhow::Result<()> {
     let mut quitting = false;
 
     event_loop.run(move |event, _target, control_flow| {
+        let _keep_lock = &instance_lock;
         *control_flow = ControlFlow::Wait;
         if quitting {
             return;

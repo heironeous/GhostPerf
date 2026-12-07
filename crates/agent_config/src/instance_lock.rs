@@ -1,10 +1,8 @@
-//! Single-instance guard: an exclusive OS file lock on `agent.lock`.
+//! Single-instance guard: an exclusive OS file lock (`agent.lock`, `tray.lock`).
 //!
-//! Binding a fixed control port used to double as this guard, implicitly.
-//! Now that each agent gets its own OS-assigned port, nothing else would
-//! stop a second agent from starting — and a second agent is actively
-//! harmful, not just wasteful: on startup it closes "orphaned" sessions,
-//! which would include the first agent's still-recording one.
+//! Shared between the agent (where a second instance would wrongly close the
+//! first's active session as "orphaned") and the tray (where a second instance
+//! would create a duplicate tray icon polling the same agent).
 //!
 //! An OS lock rather than a PID file because the OS drops it the moment the
 //! holder exits, however it exits (including a crash or `taskkill /F`), so
@@ -13,10 +11,10 @@
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::Path;
 
-/// The lock is held for as long as the returned `File` is alive, so the
-/// caller keeps it for the life of the process. `None` means another agent
-/// already holds it.
-pub fn acquire(path: &Path) -> std::io::Result<Option<File>> {
+/// Acquires an exclusive, non-blocking lock on `path`. The lock is held for as
+/// long as the returned `File` is alive, so the caller keeps it for the life of
+/// the process. `None` means another instance already holds it.
+pub fn acquire_instance_lock(path: &Path) -> std::io::Result<Option<File>> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -40,22 +38,22 @@ mod tests {
     fn second_acquire_fails_until_first_is_released() {
         let dir =
             std::env::temp_dir().join(format!("ghostperf-instance-test-{}", std::process::id()));
-        let path = dir.join("agent.lock");
+        let path = dir.join("instance.lock");
 
-        let first = acquire(&path).unwrap();
-        assert!(first.is_some(), "first agent should get the lock");
-        // Separate handle, as a second agent process would have — locks are
+        let first = acquire_instance_lock(&path).unwrap();
+        assert!(first.is_some(), "first instance should get the lock");
+        // Separate handle, as a second process would have — locks are
         // per-handle on Windows and per-open-file-description on Linux, so
         // this exercises the real contention path within one test process.
         assert!(
-            acquire(&path).unwrap().is_none(),
-            "second agent must be refused"
+            acquire_instance_lock(&path).unwrap().is_none(),
+            "second instance must be refused"
         );
 
         drop(first);
         assert!(
-            acquire(&path).unwrap().is_some(),
-            "lock should be free again once the first agent exits"
+            acquire_instance_lock(&path).unwrap().is_some(),
+            "lock should be free again once the first instance exits"
         );
     }
 }

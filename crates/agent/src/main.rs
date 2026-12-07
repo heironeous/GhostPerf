@@ -5,7 +5,6 @@
 
 mod core;
 mod eventlog;
-mod instance;
 mod ipc;
 mod live;
 mod platform;
@@ -55,7 +54,7 @@ fn run() -> anyhow::Result<()> {
     // Must come before opening the store: a second agent would otherwise
     // close the first one's in-progress session as "orphaned" below.
     let lock_path = agent_config::data_dir().join("agent.lock");
-    let Some(_instance_lock) = instance::acquire(&lock_path)
+    let Some(_instance_lock) = agent_config::acquire_instance_lock(&lock_path)
         .with_context(|| format!("failed to open instance lock {}", lock_path.display()))?
     else {
         let port_file = agent_config::port_file_path();
