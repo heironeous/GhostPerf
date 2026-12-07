@@ -14,6 +14,98 @@ use crate::now_millis;
 /// thread's idle CPU cost (see TODO.md).
 const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
+/// When wall-clock time advances this much further than unbiased/active
+/// interrupt time across a single sleep, the system suspended or hibernated
+/// (rather than suffering a scheduler stall). Generous enough to ignore
+/// ordinary NTP clock adjustments.
+const SLEEP_GAP_THRESHOLD_MS: i64 = 5_000;
+
+#[derive(Debug, Clone, Copy)]
+struct ClockSample {
+    /// Monotonic time spent while the OS was awake (excludes sleep/hibernate).
+    active: Duration,
+    /// Wall-clock milliseconds since Unix epoch.
+    wall_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct DetectedEvent {
+    ts: i64,
+    kind: &'static str,
+    value: f64,
+    detail: Option<String>,
+}
+
+/// Reads an awake-only monotonic clock: on Windows `QueryUnbiasedInterruptTime`
+/// pauses across sleep/hibernate/Modern Standby (unlike `Instant`/QPC, which
+/// advances across resume). On Linux `Instant` (`CLOCK_MONOTONIC`) already
+/// pauses across suspend.
+fn active_clock(origin: Instant) -> Duration {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::System::WindowsProgramming::QueryUnbiasedInterruptTime;
+        let mut ticks_100ns: u64 = 0;
+        // SAFETY: passes a valid pointer to a local u64.
+        if unsafe { QueryUnbiasedInterruptTime(&mut ticks_100ns) }.as_bool() {
+            let nanos = u128::from(ticks_100ns) * 100;
+            return Duration::new(
+                (nanos / 1_000_000_000) as u64,
+                (nanos % 1_000_000_000) as u32,
+            );
+        }
+    }
+    origin.elapsed()
+}
+
+fn sample_clock(origin: Instant) -> ClockSample {
+    ClockSample {
+        active: active_clock(origin),
+        wall_ms: now_millis(),
+    }
+}
+
+/// Pure classification of a single recording-active wakeup, split out for
+/// deterministic unit testing of sleep/resume vs. real stalls and stall start
+/// timestamping.
+fn classify_wakeup(
+    prev: ClockSample,
+    curr: ClockSample,
+    check_interval: Duration,
+    threshold: Duration,
+) -> Option<DetectedEvent> {
+    let active_elapsed = curr.active.saturating_sub(prev.active);
+    let active_ms = active_elapsed.as_millis() as i64;
+    let wall_elapsed_ms = curr.wall_ms.saturating_sub(prev.wall_ms);
+    let suspend_gap_ms = wall_elapsed_ms.saturating_sub(active_ms);
+
+    if suspend_gap_ms >= SLEEP_GAP_THRESHOLD_MS {
+        return Some(DetectedEvent {
+            ts: prev.wall_ms,
+            kind: "system_sleep",
+            value: suspend_gap_ms as f64,
+            detail: Some(format!(
+                "System suspended for ~{:.1} s",
+                suspend_gap_ms as f64 / 1000.0
+            )),
+        });
+    }
+
+    let overshoot = active_elapsed.saturating_sub(check_interval);
+    if overshoot >= threshold {
+        // Stamp when the stall began rather than when it ended so the chart
+        // marker lines up with the onset of multi-second freezes.
+        let started_ts = curr.wall_ms.saturating_sub(active_ms);
+        return Some(DetectedEvent {
+            ts: started_ts,
+            kind: "stall",
+            value: overshoot.as_secs_f64() * 1000.0,
+            detail: None,
+        });
+    }
+
+    None
+}
+
 /// Runs on a dedicated thread that does nothing but sleep for
 /// `check_interval` and measure how late it actually woke up. A busy or
 /// starved scheduler makes `thread::sleep` return later than requested;
@@ -29,7 +121,8 @@ pub fn run(
     recording_flag: Arc<AtomicBool>,
     timing: impl Fn() -> (Duration, Duration),
 ) {
-    let mut last_wake = Instant::now();
+    let origin = Instant::now();
+    let mut last_wake = sample_clock(origin);
     loop {
         let (check_interval, threshold) = timing();
         // Read once before sleeping (to pick the sleep duration) and once
@@ -47,7 +140,7 @@ pub fn run(
         } else {
             IDLE_POLL_INTERVAL
         });
-        let now = Instant::now();
+        let now = sample_clock(origin);
         let recording_after = recording_flag.load(Ordering::SeqCst);
 
         if !recording_before || !recording_after {
@@ -55,16 +148,15 @@ pub fn run(
             continue;
         }
 
-        let actual = now.duration_since(last_wake);
+        let prev = last_wake;
         last_wake = now;
 
-        let overshoot = actual.saturating_sub(check_interval);
-        if overshoot >= threshold {
+        if let Some(ev) = classify_wakeup(prev, now, check_interval, threshold) {
             let event = CoreMsg::Event {
-                ts: now_millis(),
-                kind: "stall".to_string(),
-                value: overshoot.as_secs_f64() * 1000.0,
-                detail: None,
+                ts: ev.ts,
+                kind: ev.kind.to_string(),
+                value: ev.value,
+                detail: ev.detail,
             };
             if core_tx.send(event).is_err() {
                 break; // core thread shut down
@@ -77,6 +169,91 @@ pub fn run(
 mod tests {
     use super::*;
     use std::sync::mpsc::channel;
+
+    #[test]
+    fn classify_wakeup_stamps_stall_at_start_not_end() {
+        let prev = ClockSample {
+            active: Duration::from_millis(10_000),
+            wall_ms: 1_700_000_000_000,
+        };
+        // A real 2 s freeze: both active time and wall time advance by 2015 ms.
+        let curr = ClockSample {
+            active: Duration::from_millis(12_015),
+            wall_ms: 1_700_000_002_015,
+        };
+        let ev = classify_wakeup(
+            prev,
+            curr,
+            Duration::from_millis(15),
+            Duration::from_millis(50),
+        )
+        .expect("expected a stall");
+        assert_eq!(ev.kind, "stall");
+        assert_eq!(ev.ts, 1_700_000_000_000);
+        assert!((ev.value - 2000.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn classify_wakeup_records_system_sleep_instead_of_bogus_stall() {
+        let prev = ClockSample {
+            active: Duration::from_millis(10_000),
+            wall_ms: 1_700_000_000_000,
+        };
+        // Laptop slept for 1 hour: active/unbiased clock only moved 20 ms,
+        // while wall clock jumped by 3_600_020 ms.
+        let curr = ClockSample {
+            active: Duration::from_millis(10_020),
+            wall_ms: 1_700_003_600_020,
+        };
+        let ev = classify_wakeup(
+            prev,
+            curr,
+            Duration::from_millis(15),
+            Duration::from_millis(50),
+        )
+        .expect("expected a system_sleep marker");
+        assert_eq!(ev.kind, "system_sleep");
+        assert_eq!(ev.ts, prev.wall_ms);
+        assert!((ev.value - 3_600_000.0).abs() < 1.0);
+        assert!(ev.detail.as_deref().unwrap_or("").contains("suspended"));
+    }
+
+    #[test]
+    fn classify_wakeup_ignores_small_wall_clock_skew_and_backward_ntp_step() {
+        let prev = ClockSample {
+            active: Duration::from_millis(10_000),
+            wall_ms: 1_700_000_000_000,
+        };
+        // Backward NTP step on a normal 15 ms tick: neither sleep nor stall.
+        let backward = ClockSample {
+            active: Duration::from_millis(10_015),
+            wall_ms: 1_699_999_990_000,
+        };
+        assert_eq!(
+            classify_wakeup(
+                prev,
+                backward,
+                Duration::from_millis(15),
+                Duration::from_millis(50),
+            ),
+            None
+        );
+
+        // Small forward NTP bump (1 s) below SLEEP_GAP_THRESHOLD_MS: not sleep.
+        let small_bump = ClockSample {
+            active: Duration::from_millis(10_015),
+            wall_ms: 1_700_000_001_015,
+        };
+        assert_eq!(
+            classify_wakeup(
+                prev,
+                small_bump,
+                Duration::from_millis(15),
+                Duration::from_millis(50),
+            ),
+            None
+        );
+    }
 
     #[test]
     fn flags_a_sleep_that_overshoots_the_threshold() {

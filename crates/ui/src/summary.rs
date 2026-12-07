@@ -72,6 +72,7 @@ pub fn event_counts<'a>(events: impl IntoIterator<Item = &'a Event>) -> Vec<(Str
 pub fn event_label(kind: &str) -> String {
     match kind {
         "stall" => "Stall".into(),
+        "system_sleep" => "System sleep".into(),
         "cpu_spike" => "CPU spike".into(),
         "mem_spike" => "Memory spike".into(),
         "temp_spike" => "Temperature spike".into(),

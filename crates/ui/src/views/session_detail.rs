@@ -342,6 +342,7 @@ fn perf_hover_label(
 fn event_color(kind: &str) -> Color32 {
     match kind {
         "stall" => theme::WARN,
+        "system_sleep" => Color32::from_rgb(0x7c, 0x93, 0xb8),
         "cpu_spike" => theme::BAD,
         "mem_spike" => Color32::from_rgb(0xc0, 0x7b, 0xf2),
         "temp_spike" => Color32::from_rgb(0xff, 0x7a, 0x45),
