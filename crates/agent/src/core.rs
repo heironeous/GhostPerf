@@ -17,6 +17,59 @@ use agent_config::AgentConfig;
 const MAX_BUFFERED_SAMPLES: usize = 3_600;
 const MAX_BUFFERED_EVENTS: usize = 10_000;
 
+/// How far below the threshold CPU or memory must drop before crossing it
+/// again emits a new spike event, matching `ThermalWatch`'s hysteresis.
+const SPIKE_HYSTERESIS_PCT: f32 = 5.0;
+
+/// Per-session state for edge-triggered `cpu_spike` and `mem_spike` events.
+/// Reset on each new session so an already-spiking machine is still flagged
+/// at the start of a recording.
+#[derive(Default)]
+struct SpikeWatch {
+    cpu_high: bool,
+    mem_high: bool,
+}
+
+impl SpikeWatch {
+    fn check(&mut self, sample: &MetricSample, config: &AgentConfig, out: &mut Vec<NewEvent>) {
+        if sample.cpu_pct >= config.cpu_spike_threshold_pct {
+            if !self.cpu_high {
+                self.cpu_high = true;
+                out.push(NewEvent {
+                    ts: sample.ts,
+                    kind: "cpu_spike".to_string(),
+                    value: sample.cpu_pct as f64,
+                    detail: Some(format!(
+                        "CPU reached {:.1}% (threshold {:.0}%)",
+                        sample.cpu_pct, config.cpu_spike_threshold_pct
+                    )),
+                });
+            }
+        } else if sample.cpu_pct < config.cpu_spike_threshold_pct - SPIKE_HYSTERESIS_PCT {
+            self.cpu_high = false;
+        }
+
+        if let Some(mem_pct) = sample.mem_used_pct() {
+            if mem_pct >= config.mem_spike_threshold_pct {
+                if !self.mem_high {
+                    self.mem_high = true;
+                    out.push(NewEvent {
+                        ts: sample.ts,
+                        kind: "mem_spike".to_string(),
+                        value: mem_pct as f64,
+                        detail: Some(format!(
+                            "Memory reached {:.1}% (threshold {:.0}%)",
+                            mem_pct, config.mem_spike_threshold_pct
+                        )),
+                    });
+                }
+            } else if mem_pct < config.mem_spike_threshold_pct - SPIKE_HYSTERESIS_PCT {
+                self.mem_high = false;
+            }
+        }
+    }
+}
+
 pub enum CoreMsg {
     Start {
         label: Option<String>,
@@ -86,6 +139,7 @@ pub fn run(
     // After a failed flush, wait until `flush_interval` before retrying rather
     // than hitting the DB (and its busy_timeout) on every incoming sample.
     let mut last_flush_failed = false;
+    let mut spike_watch = SpikeWatch::default();
     let mut thermal_watch = ThermalWatch::default();
 
     loop {
@@ -101,6 +155,7 @@ pub fn run(
                         .map_err(anyhow::Error::from)
                         .map(|id| {
                             current_session = Some((id, started_at));
+                            spike_watch = SpikeWatch::default();
                             thermal_watch = ThermalWatch::default();
                             recording_flag.store(true, Ordering::SeqCst);
                             log::info!("session {id} started (label: {label:?})");
@@ -171,7 +226,7 @@ pub fn run(
             }
             Ok(CoreMsg::Sample(sample)) => {
                 if current_session.is_some() {
-                    check_thresholds(&sample, &config, &mut events_buffer);
+                    spike_watch.check(&sample, &config, &mut events_buffer);
                     thermal_watch.check(&sample, &config, &mut events_buffer);
                     buffer.push(sample);
                     if !last_flush_failed && buffer.len() >= config.flush_batch_size {
@@ -242,35 +297,6 @@ fn keep_db_path(running: &AgentConfig, mut new: AgentConfig) -> AgentConfig {
         new.db_path = running.db_path.clone();
     }
     new
-}
-
-/// A sample at or above either threshold is recorded as a spike event
-/// alongside the regular metric row, so the UI can flag it on a timeline
-/// without having to re-scan every sample for threshold crossings.
-fn check_thresholds(
-    sample: &MetricSample,
-    config: &AgentConfig,
-    events_buffer: &mut Vec<NewEvent>,
-) {
-    if sample.cpu_pct >= config.cpu_spike_threshold_pct {
-        events_buffer.push(NewEvent {
-            ts: sample.ts,
-            kind: "cpu_spike".to_string(),
-            value: sample.cpu_pct as f64,
-            detail: None,
-        });
-    }
-
-    if let Some(mem_pct) = sample.mem_used_pct() {
-        if mem_pct >= config.mem_spike_threshold_pct {
-            events_buffer.push(NewEvent {
-                ts: sample.ts,
-                kind: "mem_spike".to_string(),
-                value: mem_pct as f64,
-                detail: None,
-            });
-        }
-    }
 }
 
 /// Everything that ends a session, shared by an explicit `stop` and by
@@ -755,30 +781,44 @@ mod tests {
     }
 
     #[test]
-    fn check_thresholds_flags_cpu_and_mem_spikes() {
+    fn spike_watch_edge_triggers_cpu_and_mem_spikes_with_hysteresis() {
         let config = AgentConfig {
             cpu_spike_threshold_pct: 90.0,
             mem_spike_threshold_pct: 80.0,
             ..AgentConfig::default()
         };
+        let make = |ts: i64, cpu: f32, mem_pct: f32| {
+            let mut s = sample(ts);
+            s.cpu_pct = cpu;
+            s.mem_used_mb = mem_pct;
+            s.mem_available_mb = 100.0 - mem_pct;
+            s
+        };
 
-        let mut below = sample(1);
-        below.cpu_pct = 50.0;
-        below.mem_used_mb = 10.0;
-        below.mem_available_mb = 90.0; // 10% used
+        let mut watch = SpikeWatch::default();
         let mut events = Vec::new();
-        check_thresholds(&below, &config, &mut events);
-        assert!(events.is_empty());
+        for s in [
+            make(1, 50.0, 50.0), // below both: nothing
+            make(2, 95.0, 85.0), // crosses both: cpu_spike + mem_spike
+            make(3, 98.0, 88.0), // sustained high: nothing
+            make(4, 87.0, 77.0), // below threshold but inside 5% hysteresis band: stays armed
+            make(5, 92.0, 82.0), // bounces back without re-arming: nothing
+            make(6, 84.0, 74.0), // below threshold - 5%: re-arms both
+            make(7, 90.0, 80.0), // exact threshold crossing: both fire again
+        ] {
+            watch.check(&s, &config, &mut events);
+        }
 
-        let mut above = sample(2);
-        above.cpu_pct = 95.0;
-        above.mem_used_mb = 85.0;
-        above.mem_available_mb = 15.0; // 85% used
-        let mut events = Vec::new();
-        check_thresholds(&above, &config, &mut events);
-        assert_eq!(events.len(), 2);
-        assert!(events.iter().any(|e| e.kind == "cpu_spike"));
-        assert!(events.iter().any(|e| e.kind == "mem_spike"));
+        let summary: Vec<(i64, &str)> = events.iter().map(|e| (e.ts, e.kind.as_str())).collect();
+        assert_eq!(
+            summary,
+            [
+                (2, "cpu_spike"),
+                (2, "mem_spike"),
+                (7, "cpu_spike"),
+                (7, "mem_spike"),
+            ]
+        );
     }
 
     /// End-to-end through the core thread: a spiking sample should produce

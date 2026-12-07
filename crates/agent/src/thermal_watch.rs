@@ -1,9 +1,8 @@
 //! Temperature and throttling events (Phase 8), from each recorded sample.
 //!
-//! Unlike `cpu_spike`/`mem_spike`, which are recorded for every sample over
-//! their threshold, these fire once when a condition *starts*. A hot GPU or
-//! a power-limited CPU stays that way for a whole gaming session, and one
-//! event per second for an hour would bury every other marker on the chart.
+//! Like `SpikeWatch` in `core.rs`, these fire once when a condition *starts*
+//! and require cooling below a hysteresis band to re-arm, so sustained heat or
+//! power limits don't flood the chart with one marker per second.
 
 use std::collections::HashSet;
 
