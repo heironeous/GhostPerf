@@ -1,6 +1,25 @@
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+use std::time::Duration;
+
+/// How long SQLite waits for another connection's write lock (e.g. UI rename
+/// or delete vs. agent batch flush or retention VACUUM) before failing with
+/// `SQLITE_BUSY`.
+const BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
+
+/// Columns added to `metrics` by `migrate` after the original schema.
+const MIGRATED_METRICS_COLUMNS: &[&str] = &[
+    "context_switches_per_sec",
+    "page_faults_per_sec",
+    "gpu_pct",
+    "disk_queue_len",
+    "temps_json",
+    "cpu_freq_mhz",
+    "cpu_perf_pct",
+    "cpu_perf_limit_pct",
+    "cpu_perf_limit_flags",
+];
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -268,11 +287,72 @@ pub struct Store {
 impl Store {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let conn = Connection::open(path)?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         let store = Self { conn };
-        store.migrate()?;
+        if !store.schema_is_current()? {
+            store.migrate()?;
+        }
         Ok(store)
+    }
+
+    /// Opens an existing database strictly read-only, without running
+    /// `PRAGMA journal_mode` or DDL migrations. Safe to call while the agent
+    /// holds a write lock or on a read-only copy of a database.
+    pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self> {
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(path, flags)?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
+        Ok(Self { conn })
+    }
+
+    /// Opens an existing database for the UI: read-write (so rename/delete
+    /// still work) without acquiring DDL or WAL-setup locks when the schema
+    /// is already current, and falling back to [`Self::open_read_only`] when
+    /// the file cannot be opened writable.
+    pub fn open_existing(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        match Connection::open_with_flags(path, flags) {
+            Ok(conn) => {
+                conn.busy_timeout(BUSY_TIMEOUT)?;
+                let store = Self { conn };
+                if !store.schema_is_current()? {
+                    store.migrate()?;
+                }
+                Ok(store)
+            }
+            Err(e) if path.exists() => Self::open_read_only(path).or(Err(e.into())),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Overrides the connection's `busy_timeout` (defaults to 5 s).
+    pub fn set_busy_timeout(&self, timeout: Duration) -> Result<()> {
+        self.conn.busy_timeout(timeout)?;
+        Ok(())
+    }
+
+    /// Read-only check for whether every table and migrated column already
+    /// exists, so opening an up-to-date DB never takes a DDL write lock.
+    fn schema_is_current(&self) -> Result<bool> {
+        let tables: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master \
+             WHERE type = 'table' AND name IN ('sessions', 'metrics', 'events')",
+            [],
+            |row| row.get(0),
+        )?;
+        if tables < 3 {
+            return Ok(false);
+        }
+        let mut stmt = self.conn.prepare("PRAGMA table_info(metrics)")?;
+        let columns: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(MIGRATED_METRICS_COLUMNS
+            .iter()
+            .all(|col| columns.iter().any(|existing| existing == col)))
     }
 
     fn migrate(&self) -> Result<()> {
@@ -687,16 +767,17 @@ impl Store {
     }
 
     pub fn delete_session(&self, session_id: i64) -> Result<()> {
-        self.conn.execute(
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
             "DELETE FROM metrics WHERE session_id = ?1",
             params![session_id],
         )?;
-        self.conn.execute(
+        tx.execute(
             "DELETE FROM events WHERE session_id = ?1",
             params![session_id],
         )?;
-        self.conn
-            .execute("DELETE FROM sessions WHERE id = ?1", params![session_id])?;
+        tx.execute("DELETE FROM sessions WHERE id = ?1", params![session_id])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -1499,6 +1580,129 @@ mod tests {
         let metrics = store.metrics_for_session(id).unwrap();
         assert_eq!(metrics[0].context_switches_per_sec, 9.0);
         assert_eq!(metrics[0].disk_queue_len, None);
+
+        drop(store);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", db_path.display()));
+        }
+    }
+
+    #[test]
+    fn busy_timeout_is_configured_and_waits_out_a_brief_write_lock() {
+        let db_path = std::env::temp_dir().join(format!(
+            "ghostperf-busy-timeout-test-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+
+        let store = Store::open(&db_path).unwrap();
+        let timeout: i64 = store
+            .conn
+            .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(timeout, BUSY_TIMEOUT.as_millis() as i64);
+
+        // Hold an IMMEDIATE write transaction on a second connection briefly;
+        // `start_session` should wait for it rather than failing with SQLITE_BUSY.
+        let lock_path = db_path.clone();
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let blocker = std::thread::spawn(move || {
+            let conn = Connection::open(&lock_path).unwrap();
+            conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+            locked_tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(120));
+            conn.execute_batch("COMMIT").unwrap();
+        });
+        locked_rx.recv().unwrap();
+
+        let id = store.start_session(100, Some("after-lock"), None).unwrap();
+        assert!(store.get_session(id).unwrap().is_some());
+        blocker.join().unwrap();
+
+        drop(store);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", db_path.display()));
+        }
+    }
+
+    #[test]
+    fn open_read_only_and_open_existing_read_a_readonly_db_without_migrating() {
+        let db_path = std::env::temp_dir().join(format!(
+            "ghostperf-readonly-test-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+
+        let id = {
+            let store = Store::open(&db_path).unwrap();
+            let id = store.start_session(1000, Some("archived"), None).unwrap();
+            store.stop_session(id, 2000).unwrap();
+            // Flush WAL into the main DB file so opening read-only works
+            // without touching -wal.
+            store
+                .conn
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+                .unwrap();
+            id
+        };
+
+        let mut perms = std::fs::metadata(&db_path).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&db_path, perms).unwrap();
+
+        let ro = Store::open_read_only(&db_path).unwrap();
+        assert_eq!(
+            ro.get_session(id).unwrap().unwrap().label.as_deref(),
+            Some("archived")
+        );
+        assert!(ro.rename_session(id, Some("nope")).is_err());
+        drop(ro);
+
+        let viewer = Store::open_existing(&db_path).unwrap();
+        assert_eq!(viewer.list_sessions().unwrap().len(), 1);
+        drop(viewer);
+
+        let mut perms = std::fs::metadata(&db_path).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        std::fs::set_permissions(&db_path, perms).unwrap();
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", db_path.display()));
+        }
+    }
+
+    #[test]
+    fn delete_session_removes_metrics_events_and_session_together() {
+        let db_path = std::env::temp_dir().join(format!(
+            "ghostperf-delete-tx-test-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let store = Store::open(&db_path).unwrap();
+        let id = store.start_session(1, None, None).unwrap();
+        store
+            .insert_events_batch(
+                id,
+                &[NewEvent {
+                    ts: 2,
+                    kind: "stall".into(),
+                    value: 55.0,
+                    detail: None,
+                }],
+            )
+            .unwrap();
+        store.delete_session(id).unwrap();
+        assert!(store.get_session(id).unwrap().is_none());
+        assert!(store.events_for_session(id).unwrap().is_empty());
 
         drop(store);
         for suffix in ["", "-wal", "-shm"] {

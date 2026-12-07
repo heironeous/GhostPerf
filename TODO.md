@@ -35,11 +35,7 @@ Ordered from highest-impact reliability/diagnostic wins to longer-term platform 
 
 Bugs, silent data-loss paths, and measurement inaccuracies that affect sessions today.
 
-- [ ] **SQLite concurrency & durability hardening (`crates/storage/src/lib.rs`, `crates/agent/src/core.rs`, `crates/ui/src/data.rs`)**
-  - Set `PRAGMA busy_timeout = 5000` in `Store::open` so concurrent UI renames/deletes vs. agent flushes or `VACUUM` don't fail immediately with `SQLITE_BUSY`.
-  - Don't call `buffer.clear()` / `events_buffer.clear()` in `core::flush` when `insert_metrics_batch` / `insert_events_batch` fails; retain and retry on the next flush up to a bounded cap so transient lock errors don't drop samples.
-  - Wrap `Store::delete_session` in a transaction (matching `prune_older_than`) so a crash or concurrent read can't see a half-deleted session.
-  - Add a read-only / no-migrate `Store::open_read_only` (or skip `migrate()` on read-only paths) for UI reads so opening a database while the agent writes—or inspecting a copied read-only DB—never contends on DDL.
+- [x] **SQLite concurrency & durability hardening (`crates/storage/src/lib.rs`, `crates/agent/src/core.rs`, `crates/ui/src/data.rs`)** — `Store::open`/`open_read_only`/`open_existing` configure a 5 s `busy_timeout`, skip DDL when `schema_is_current()`, and let `ui::data::Db::open` fall back to read-only; `delete_session` runs in a transaction; `core::flush` retains/caps failed batches for retry (`flush_with_caps`). Tests: `storage::tests::{busy_timeout_is_configured_and_waits_out_a_brief_write_lock, open_read_only_and_open_existing_read_a_readonly_db_without_migrating, delete_session_removes_metrics_events_and_session_together}`, `agent::core::tests::failed_flush_retains_and_caps_buffers_until_retry_succeeds`.
 - [ ] **Fix Windows GPU utilization aggregation (`crates/agent/src/platform/windows_impl.rs`)**
   - `read_gpu_array` currently sums every `\GPU Engine(*)\Utilization Percentage` instance across all engine types (3D, Copy, Video Decode, Compute) and all adapters, then clamps to 100%. This double-counts parallel engines and mixes iGPU + dGPU.
   - Parse instance names to group by `(luid, engtype)`: sum across PIDs within each engine, then take the max engine per adapter (matching Task Manager).

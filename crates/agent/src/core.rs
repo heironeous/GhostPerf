@@ -11,6 +11,12 @@ use crate::now_millis;
 use crate::thermal_watch::ThermalWatch;
 use agent_config::AgentConfig;
 
+/// Upper bounds on in-memory buffers when flushes fail repeatedly (e.g. disk
+/// full or persistent lock): keeps transient failures from losing data while
+/// bounding memory if the store stays unwritable.
+const MAX_BUFFERED_SAMPLES: usize = 3_600;
+const MAX_BUFFERED_EVENTS: usize = 10_000;
+
 pub enum CoreMsg {
     Start {
         label: Option<String>,
@@ -77,6 +83,9 @@ pub fn run(
     // `sample_interval_ms`, so a plain `recv_timeout(flush_interval)` would
     // never time out and only the size-based flush would ever fire.
     let mut last_flush = Instant::now();
+    // After a failed flush, wait until `flush_interval` before retrying rather
+    // than hitting the DB (and its busy_timeout) on every incoming sample.
+    let mut last_flush_failed = false;
     let mut thermal_watch = ThermalWatch::default();
 
     loop {
@@ -165,9 +174,9 @@ pub fn run(
                     check_thresholds(&sample, &config, &mut events_buffer);
                     thermal_watch.check(&sample, &config, &mut events_buffer);
                     buffer.push(sample);
-                    if buffer.len() >= config.flush_batch_size {
+                    if !last_flush_failed && buffer.len() >= config.flush_batch_size {
                         if let Some((id, _)) = current_session {
-                            flush(&store, id, &mut buffer, &mut events_buffer);
+                            last_flush_failed = !flush(&store, id, &mut buffer, &mut events_buffer);
                         }
                         last_flush = Instant::now();
                     }
@@ -214,7 +223,7 @@ pub fn run(
 
         if last_flush.elapsed() >= flush_interval {
             if let Some((id, _)) = current_session {
-                flush(&store, id, &mut buffer, &mut events_buffer);
+                last_flush_failed = !flush(&store, id, &mut buffer, &mut events_buffer);
             }
             last_flush = Instant::now();
         }
@@ -283,7 +292,19 @@ fn finish_session(
         correlated = events.len();
         events_buffer.extend(events);
     }
-    flush(store, id, buffer, events_buffer);
+    if !flush(store, id, buffer, events_buffer) {
+        // The session is ending: clear any data that still couldn't be written
+        // so it can't leak into the next session.
+        if !buffer.is_empty() || !events_buffer.is_empty() {
+            log::error!(
+                "dropping {} unflushed sample(s) and {} event(s) on session {id} stop",
+                buffer.len(),
+                events_buffer.len()
+            );
+            buffer.clear();
+            events_buffer.clear();
+        }
+    }
     store.stop_session(id, ended_at)?;
     log::info!(
         "session {id} stopped after {:.1}s ({correlated} Event Log entries correlated)",
@@ -314,24 +335,74 @@ pub(crate) fn prune_by_retention(store: &Store, config: &AgentConfig) {
     }
 }
 
+/// Writes buffered samples and events to SQLite. Returns `true` if every
+/// non-empty write succeeded. On error, retains the unwritten entries (up to
+/// `MAX_BUFFERED_*`) so a transient lock failure retries on the next flush
+/// instead of silently dropping data.
 fn flush(
     store: &Store,
     session_id: i64,
     buffer: &mut Vec<MetricSample>,
     events_buffer: &mut Vec<NewEvent>,
-) {
+) -> bool {
+    flush_with_caps(
+        store,
+        session_id,
+        buffer,
+        events_buffer,
+        MAX_BUFFERED_SAMPLES,
+        MAX_BUFFERED_EVENTS,
+    )
+}
+
+fn flush_with_caps(
+    store: &Store,
+    session_id: i64,
+    buffer: &mut Vec<MetricSample>,
+    events_buffer: &mut Vec<NewEvent>,
+    max_samples: usize,
+    max_events: usize,
+) -> bool {
+    let mut ok = true;
     if !buffer.is_empty() {
-        if let Err(e) = store.insert_metrics_batch(session_id, buffer) {
-            log::error!("failed to flush metrics batch: {e}");
+        match store.insert_metrics_batch(session_id, buffer) {
+            Ok(()) => buffer.clear(),
+            Err(e) => {
+                ok = false;
+                log::error!(
+                    "failed to flush {} metric sample(s) (retaining for retry): {e}",
+                    buffer.len()
+                );
+                if buffer.len() > max_samples {
+                    let drop_count = buffer.len() - max_samples;
+                    buffer.drain(..drop_count);
+                    log::warn!(
+                        "dropped {drop_count} oldest buffered sample(s) after exceeding cap of {max_samples}"
+                    );
+                }
+            }
         }
-        buffer.clear();
     }
     if !events_buffer.is_empty() {
-        if let Err(e) = store.insert_events_batch(session_id, events_buffer) {
-            log::error!("failed to flush events batch: {e}");
+        match store.insert_events_batch(session_id, events_buffer) {
+            Ok(()) => events_buffer.clear(),
+            Err(e) => {
+                ok = false;
+                log::error!(
+                    "failed to flush {} event(s) (retaining for retry): {e}",
+                    events_buffer.len()
+                );
+                if events_buffer.len() > max_events {
+                    let drop_count = events_buffer.len() - max_events;
+                    events_buffer.drain(..drop_count);
+                    log::warn!(
+                        "dropped {drop_count} oldest buffered event(s) after exceeding cap of {max_events}"
+                    );
+                }
+            }
         }
-        events_buffer.clear();
     }
+    ok
 }
 
 /// The `tail` reply: copies of what's buffered, so the next flush is
@@ -805,5 +876,81 @@ mod tests {
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", db_path.display()));
         }
+    }
+
+    #[test]
+    fn failed_flush_retains_and_caps_buffers_until_retry_succeeds() {
+        let db_path = temp_db("flush-retry");
+        let writable = Store::open(&db_path).unwrap();
+        let session_id = writable.start_session(1, None, None).unwrap();
+        let readonly = Store::open_read_only(&db_path).unwrap();
+
+        let mut samples = vec![sample(10), sample(20), sample(30)];
+        let mut events = vec![
+            NewEvent {
+                ts: 10,
+                kind: "stall".into(),
+                value: 60.0,
+                detail: None,
+            },
+            NewEvent {
+                ts: 20,
+                kind: "stall".into(),
+                value: 70.0,
+                detail: None,
+            },
+            NewEvent {
+                ts: 30,
+                kind: "stall".into(),
+                value: 80.0,
+                detail: None,
+            },
+        ];
+
+        // Read-only store fails both writes; buffers keep the newest 2 items each.
+        assert!(!flush_with_caps(
+            &readonly,
+            session_id,
+            &mut samples,
+            &mut events,
+            2,
+            2
+        ));
+        assert_eq!(samples.iter().map(|s| s.ts).collect::<Vec<_>>(), [20, 30]);
+        assert_eq!(events.iter().map(|e| e.ts).collect::<Vec<_>>(), [20, 30]);
+
+        // Retrying against the writable store persists the retained entries and clears buffers.
+        assert!(flush_with_caps(
+            &writable,
+            session_id,
+            &mut samples,
+            &mut events,
+            2,
+            2
+        ));
+        assert!(samples.is_empty());
+        assert!(events.is_empty());
+        assert_eq!(
+            writable
+                .metrics_for_session(session_id)
+                .unwrap()
+                .iter()
+                .map(|s| s.ts)
+                .collect::<Vec<_>>(),
+            [20, 30]
+        );
+        assert_eq!(
+            writable
+                .events_for_session(session_id)
+                .unwrap()
+                .iter()
+                .map(|e| e.ts)
+                .collect::<Vec<_>>(),
+            [20, 30]
+        );
+
+        drop(readonly);
+        drop(writable);
+        remove_db(&db_path);
     }
 }

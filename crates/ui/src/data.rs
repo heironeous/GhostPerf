@@ -15,9 +15,15 @@ pub struct Db {
 
 impl Db {
     pub fn open(path: impl AsRef<std::path::Path>) -> anyhow::Result<Self> {
-        Ok(Self {
-            store: Store::open(path)?,
-        })
+        let path = path.as_ref();
+        // Avoid DDL/WAL write locks when opening an existing DB (and allow
+        // viewing read-only copies); create the DB only when it doesn't exist yet.
+        let store = if path.exists() {
+            Store::open_existing(path)?
+        } else {
+            Store::open(path)?
+        };
+        Ok(Self { store })
     }
 
     /// See `Store::data_version`.
