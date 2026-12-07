@@ -42,8 +42,7 @@ Bugs, silent data-loss paths, and measurement inaccuracies that affect sessions 
 - [x] **Bound IPC server connections (`crates/agent/src/ipc.rs`)** — `handle_connection` sets 2 s read/write socket timeouts (`CONN_IO_TIMEOUT`) and caps command lines at 4096 bytes (`MAX_COMMAND_LINE_BYTES`). Tests: `ipc::tests::{silent_client_times_out_instead_of_hanging_handler, oversized_command_line_is_rejected}`.
 - [x] **Runtime log rotation (`crates/logging/src/lib.rs`)** — `FileLogger` tracks `bytes_written` and closes, rotates to `.log.1`, and re-opens the log file at runtime whenever it exceeds `MAX_LOG_BYTES` (5 MiB). Test: `logging::tests::runtime_logging_rotates_once_size_cap_is_exceeded`.
 - [x] **Single-instance guard for `ghostperf-tray` (`crates/agent_config/src/instance_lock.rs`, `crates/tray/src/main.rs`, `crates/agent/src/main.rs`)** — extracted `acquire_instance_lock` into `agent_config` so both `agent.lock` and `tray.lock` share one exclusive OS lock implementation; a second tray exits cleanly before creating a duplicate icon. Test: `agent_config::instance_lock::tests::second_acquire_fails_until_first_is_released`.
-- [ ] **Fix `README.md` typo ([README.md](README.md#L115))**
-  - Replace the literal tab character in `	emp_spike` with `` `temp_spike` ``.
+- [x] **Fix `README.md` typo ([README.md](README.md#L115))** — replaced literal tab in `	emp_spike` with `` `temp_spike` `` (and code-formatted `` `cpu_throttle` ``).
 
 ---
 

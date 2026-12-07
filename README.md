@@ -112,7 +112,7 @@ GhostPerf records what Windows exposes without admin rights:
 
 The **CPU's own temperature isn't recorded**: Windows has no way to read it without a kernel driver (see TODO.md Phase 8).
 
-Two kinds of event are marked on the charts. 	emp_spike marks a GPU or board sensor reaching its threshold in Settings (85 °C and 80 °C by default), once per crossing. cpu_throttle marks the CPU starting to be limited.
+Two kinds of event are marked on the charts. `temp_spike` marks a GPU or board sensor reaching its threshold in Settings (85 °C and 80 °C by default), once per crossing. `cpu_throttle` marks the CPU starting to be limited.
 
 ## Using the overlay
 
