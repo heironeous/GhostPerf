@@ -22,14 +22,21 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-/// Rotated on startup once it's past this size, keeping one previous file
-/// (`<name>.log.1`). A size cap rather than daily files: the agent normally
-/// logs a few lines per session, so only something pathological (a crash
-/// loop being relaunched every second) could grow it quickly.
+/// Rotated on startup and at runtime once it passes this size, keeping one
+/// previous file (`<name>.log.1`). A size cap rather than daily files: the
+/// agent normally logs a few lines per session, so only something pathological
+/// (a recurring warning or crash loop) grows it quickly.
 const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
 
+struct LogState {
+    file: Option<File>,
+    bytes_written: u64,
+}
+
 pub struct FileLogger {
-    file: Mutex<Option<File>>,
+    path: PathBuf,
+    max_bytes: u64,
+    state: Mutex<LogState>,
 }
 
 impl FileLogger {
@@ -37,21 +44,53 @@ impl FileLogger {
     /// stderr, and a monitoring tool refusing to start because its log
     /// directory is unwritable would be worse than one that logs less.
     pub fn open(dir: &Path, name: &str) -> (Self, Option<PathBuf>) {
+        Self::open_with_max_bytes(dir, name, MAX_LOG_BYTES)
+    }
+
+    fn open_with_max_bytes(dir: &Path, name: &str, max_bytes: u64) -> (Self, Option<PathBuf>) {
         let path = dir.join(format!("{name}.log"));
         let file = std::fs::create_dir_all(dir)
             .and_then(|()| {
-                rotate_if_large(&path, MAX_LOG_BYTES)?;
+                rotate_if_large(&path, max_bytes)?;
                 OpenOptions::new().create(true).append(true).open(&path)
             })
             .map_err(|e| eprintln!("{name}: can't open log file {}: {e}", path.display()))
             .ok();
-        let opened = file.as_ref().map(|_| path);
+        let bytes_written = file
+            .as_ref()
+            .and_then(|f| f.metadata().ok())
+            .map_or(0, |m| m.len());
+        let opened = file.as_ref().map(|_| path.clone());
         (
             Self {
-                file: Mutex::new(file),
+                path,
+                max_bytes,
+                state: Mutex::new(LogState {
+                    file,
+                    bytes_written,
+                }),
             },
             opened,
         )
+    }
+
+    /// Closes the current handle before renaming (Windows refuses to rename
+    /// an open file), moves `<name>.log` to `<name>.log.1`, and opens a fresh
+    /// `<name>.log`. If rename fails (e.g. another viewer has the file open),
+    /// re-opens in append mode so logging continues uninterrupted.
+    fn rotate_locked(&self, state: &mut LogState) {
+        state.file = None;
+        let _ = rotate_if_large(&self.path, self.max_bytes);
+        let reopened = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+            .ok();
+        state.bytes_written = reopened
+            .as_ref()
+            .and_then(|f| f.metadata().ok())
+            .map_or(0, |m| m.len());
+        state.file = reopened;
     }
 }
 
@@ -75,9 +114,14 @@ impl log::Log for FileLogger {
         // A poisoned lock only means another thread panicked mid-write; the
         // file handle itself is still fine, and losing logging after a panic
         // is the worst possible time to lose it.
-        let mut file = self.file.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(file) = file.as_mut() {
-            let _ = file.write_all(line.as_bytes());
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.file.is_some() && state.bytes_written > self.max_bytes {
+            self.rotate_locked(&mut state);
+        }
+        if let Some(file) = state.file.as_mut() {
+            if file.write_all(line.as_bytes()).is_ok() {
+                state.bytes_written = state.bytes_written.saturating_add(line.len() as u64);
+            }
         }
         let _ = std::io::stderr().write_all(line.as_bytes());
     }
@@ -224,5 +268,40 @@ mod tests {
             std::fs::read_to_string(dir.join("agent.log.1")).unwrap(),
             "newer contents"
         );
+    }
+
+    #[test]
+    fn runtime_logging_rotates_once_size_cap_is_exceeded() {
+        let dir = scratch_dir("runtime-rotate");
+        // Each formatted line is ~45 bytes; a 100-byte cap triggers rotation
+        // after 3 lines without restarting the logger.
+        let (logger, path) = FileLogger::open_with_max_bytes(&dir, "agent", 100);
+        let path = path.expect("log file should open");
+        let rotated = dir.join("agent.log.1");
+        log::set_max_level(log::LevelFilter::Info);
+
+        let write_msg = |msg: &str| {
+            logger.log(
+                &log::Record::builder()
+                    .level(log::Level::Info)
+                    .target("agent::core")
+                    .args(format_args!("{msg}"))
+                    .build(),
+            );
+        };
+
+        write_msg("line-1-aaaaaaaaaaaaaaaa");
+        write_msg("line-2-bbbbbbbbbbbbbbbb");
+        assert!(!rotated.exists(), "should not rotate while under cap");
+
+        // Next write starts after crossing 100 bytes -> rotates before writing.
+        write_msg("line-3-cccccccccccccccc");
+        assert!(rotated.exists(), "expected runtime rotation to agent.log.1");
+        let old = std::fs::read_to_string(&rotated).unwrap();
+        let current = std::fs::read_to_string(&path).unwrap();
+        assert!(old.contains("line-1-"));
+        assert!(old.contains("line-2-"));
+        assert!(current.contains("line-3-"));
+        assert!(!current.contains("line-1-"));
     }
 }
