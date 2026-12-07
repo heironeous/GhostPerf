@@ -6,6 +6,7 @@
 
 #[cfg(not(any(target_os = "windows", target_os = "linux")))]
 mod generic_impl;
+mod gpu;
 #[cfg(target_os = "linux")]
 mod linux_impl;
 mod thermal;

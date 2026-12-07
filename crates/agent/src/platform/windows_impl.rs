@@ -21,6 +21,7 @@ use windows::Win32::System::Threading::{
 
 use storage::{CpuPerf, SensorKind, TempReading};
 
+use super::gpu;
 use super::thermal;
 use super::windows_gpu::GpuTemps;
 use super::SystemCounters;
@@ -208,13 +209,12 @@ impl PlatformCounters {
         }
     }
 
-    /// GPU Engine exposes one instance per engine (3D, Copy, Video Decode,
-    /// ...), each already a 0-100% utilization. There's no single "GPU
-    /// usage" counter, so this sums engines and clamps — an approximation,
-    /// not an exact figure.
+    /// GPU Engine exposes one instance per `(pid, adapter, engine)`: sum across
+    /// PIDs sharing the same hardware engine, then take the busiest engine
+    /// (matching Task Manager instead of summing parallel engines or adapters).
     fn read_gpu_array(&self, counter: PDH_HCOUNTER) -> Option<f32> {
-        let sum: f64 = self.read_array(counter)?.iter().map(|(_, v)| v).sum();
-        Some(sum.min(100.0) as f32)
+        let items = self.read_array(counter)?;
+        gpu::aggregate_utilization(&items)
     }
 
     /// `(instance name, value)` for every instance of a wildcard counter
