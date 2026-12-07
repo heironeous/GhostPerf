@@ -44,6 +44,15 @@ Bugs, silent data-loss paths, and measurement inaccuracies that affect sessions 
 - [x] **Single-instance guard for `ghostperf-tray` (`crates/agent_config/src/instance_lock.rs`, `crates/tray/src/main.rs`, `crates/agent/src/main.rs`)** — extracted `acquire_instance_lock` into `agent_config` so both `agent.lock` and `tray.lock` share one exclusive OS lock implementation; a second tray exits cleanly before creating a duplicate icon. Test: `agent_config::instance_lock::tests::second_acquire_fails_until_first_is_released`.
 - [x] **Fix `README.md` typo ([README.md](README.md#L115))** — replaced literal tab in `	emp_spike` with `` `temp_spike` `` (and code-formatted `` `cpu_throttle` ``).
 
+**P0 verification (2026-12-07, Windows 11, RTX 3060 Ti):** `cargo fmt --check`, `cargo clippy --workspace --all-targets` (no new warnings), `cargo build --workspace`, and `cargo test --workspace` all pass (all crates, including new tests for SQLite `busy_timeout`/read-only open/transactional delete/flush retry+cap, Windows GPU engine aggregation, `SpikeWatch` hysteresis, `stall::classify_wakeup` sleep vs. stall start-stamping, IPC timeouts/line limits, runtime log rotation, and shared `acquire_instance_lock`). Smoke-tested `target\debug\ghostperf-agent.exe` and `ghostperf-tray.exe` in an isolated scratch `%APPDATA%`: real PDH GPU aggregation reported `gpu_pct=1.4`, recording/stop/shutdown exited 0 cleanly, and a duplicate `ghostperf-tray.exe` exited 0 immediately when `tray.lock` was held.
+
+**P0 still unverified / needs manual testing:**
+- Real OS sleep / hibernate / Modern Standby cycle mid-recording (to confirm `QueryUnbiasedInterruptTime` pauses as expected on your hardware and records `system_sleep` rather than a multi-hour `stall`).
+- Comparing `gpu_pct` against Task Manager under simultaneous multi-engine load (3D + Video Decode / Copy) and on a multi-GPU (iGPU + dGPU) machine.
+- Opening `ghostperf-ui.exe` interactively against a read-only `ghostperf.db` (tested at the `storage::Store` layer, not end-to-end in the GUI).
+- Launching a second `ghostperf-tray.exe` interactively alongside a live tray instance (tested via a held `tray.lock` in scratch `APPDATA`).
+- Non-Windows/Linux compilation (`stall.rs`, `platform/gpu.rs`, `agent_config::instance_lock`) and a release/package build (`./build.ps1 -Test -Package`).
+
 ---
 
 ### P1 — Core Troubleshooting & Diagnostic Gaps
