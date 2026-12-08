@@ -59,9 +59,7 @@ Bugs, silent data-loss paths, and measurement inaccuracies that affect sessions 
 
 Making recorded sessions substantially more useful for pinpointing root causes.
 
-- [ ] **Inspectable, interactive Events table in `DetailView` (`crates/ui/src/views/session_detail.rs`)**
-  - Today events only render as vertical lines whose hover shows kind + timestamp; `Event::value` and `Event::detail` are never shown in the UI.
-  - Add a filterable Events table (time, kind, value, detail) under/beside the charts. Clicking an event zooms the charts around its timestamp and sets a surrounding ±10 s process-table window so the user immediately sees what spiked or stalled.
+- [x] **Inspectable, interactive Events table in `DetailView` (`crates/ui/src/views/session_detail.rs`)** — filterable Events card with kind chips, formatted `value`, hoverable full `detail`, "Show all" toggle, and click-to-focus (±30 s chart zoom + ±10 s process selection, pausing live follow). Tests: `views::session_detail::tests::{event_values_format_with_kind_specific_units, event_focus_window_clamps_to_session_bounds, filter_events_sorts_chronologically_and_respects_kind_filter}`.
 - [ ] **Capture Windows Event Log messages, not just provider + EventID (`crates/agent/src/eventlog/windows_impl.rs`)**
   - Use `EvtFormatMessage` (falling back to `<EventData>` values from the XML) to store a concise human-readable summary alongside `channel`/`provider`/`event_id`, so driver resets, disk timeouts, and app crashes are diagnosable directly inside GhostPerf.
 - [ ] **Sample top processes by Memory and Disk I/O, not only CPU (`crates/agent/src/sampler.rs`, `crates/storage/src/lib.rs`)**

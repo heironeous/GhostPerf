@@ -35,6 +35,14 @@ const PROCESS_TABLE_REFRESH: Duration = Duration::from_secs(1);
 /// machine has a hundred or more, which made the page mostly table.
 const PROCESS_ROWS_SHOWN: usize = 10;
 
+/// The events table lists this many until "Show all" is clicked.
+const EVENTS_ROWS_SHOWN: usize = 15;
+
+/// Half-width (seconds) of the process-table selection and chart zoom applied
+/// when clicking an event row in the Events table.
+const EVENT_SELECT_HALF_SECS: f64 = 10.0;
+const EVENT_ZOOM_HALF_SECS: f64 = 30.0;
+
 /// The per-process table's rows, and what they were computed from.
 struct ProcessTable {
     sample_count: usize,
@@ -337,6 +345,49 @@ fn perf_hover_label(
     hover_label(pos, format_pct, event_kinds)
 }
 
+/// Formats an event's numeric `value` in its natural unit for the Events table.
+fn format_event_value(kind: &str, value: f64) -> String {
+    match kind {
+        "stall" => {
+            if value >= 1000.0 {
+                format!("{:.2} s", value / 1000.0)
+            } else {
+                format!("{value:.0} ms")
+            }
+        }
+        "system_sleep" => format_duration(0, Some(value.round().max(0.0) as i64)),
+        "cpu_spike" | "mem_spike" | "cpu_throttle" => format!("{value:.1}%"),
+        "temp_spike" => format!("{value:.1} °C"),
+        k if k.starts_with("eventlog_") => "—".to_string(),
+        _ => format!("{value:.1}"),
+    }
+}
+
+/// Computes `(chart_zoom_x, process_selection_x)` in seconds-since-start when
+/// focusing an event at `event_x` within a session ending at `session_end_x`.
+fn event_focus_window(event_x: f64, session_end_x: f64) -> ((f64, f64), (f64, f64)) {
+    let end = session_end_x.max(event_x).max(1.0);
+    let clamp = |half: f64| {
+        let lo = (event_x - half).max(0.0);
+        let hi = (event_x + half).min(end).max(lo + 1.0);
+        (lo, hi)
+    };
+    (clamp(EVENT_ZOOM_HALF_SECS), clamp(EVENT_SELECT_HALF_SECS))
+}
+
+/// Filters `events` to `kind_filter` (or all if `None`), sorted chronologically.
+fn filter_events<'a>(
+    events: impl IntoIterator<Item = &'a Event>,
+    kind_filter: Option<&str>,
+) -> Vec<&'a Event> {
+    let mut out: Vec<&'a Event> = events
+        .into_iter()
+        .filter(|e| kind_filter.is_none_or(|k| e.kind == k))
+        .collect();
+    out.sort_by_key(|e| (e.ts, e.id));
+    out
+}
+
 /// Color per event `kind`, shared between the chart markers and the
 /// summary's key so a stall always looks like a stall across the view.
 fn event_color(kind: &str) -> Color32 {
@@ -592,6 +643,10 @@ pub struct DetailView {
     process_table: Option<ProcessTable>,
     /// Every process, or the first `PROCESS_ROWS_SHOWN`.
     show_all_processes: bool,
+    /// Active kind filter for the Events table (`None` = show all kinds).
+    event_filter: Option<String>,
+    /// Every matching event, or the first `EVENTS_ROWS_SHOWN`.
+    show_all_events: bool,
     /// Brush-selected window, in seconds-since-session-start (the same unit
     /// used for the plots' x axis) — `None` means "whole session".
     selection: Option<(f64, f64)>,
@@ -648,6 +703,8 @@ impl DetailView {
             chart_data,
             process_table: None,
             show_all_processes: false,
+            event_filter: None,
+            show_all_events: false,
             selection: None,
             drag_start: None,
             renaming: None,
@@ -815,6 +872,13 @@ impl DetailView {
             ui.add_space(6.0);
             self.charts(ui);
         });
+        if self.all_events().next().is_some() {
+            ui.add_space(10.0);
+            theme::card().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                self.events_table(ui);
+            });
+        }
         ui.add_space(10.0);
         theme::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -1450,6 +1514,149 @@ impl DetailView {
         );
     }
 
+    /// Filterable table of recorded (and live-buffered) events showing time,
+    /// kind, formatted value, and detail. Clicking a row zooms the charts
+    /// around the event and sets a ±10 s process-table window.
+    fn events_table(&mut self, ui: &mut egui::Ui) {
+        let counts = event_counts(self.all_events());
+        let total_all: usize = counts.iter().map(|(_, n)| n).sum();
+        if total_all == 0 {
+            return;
+        }
+        // Drop a stale filter if that kind disappeared (e.g. pending event dropped).
+        if let Some(active) = &self.event_filter {
+            if !counts.iter().any(|(k, _)| k == active) {
+                self.event_filter = None;
+            }
+        }
+
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.label(RichText::new("Events").strong()).on_hover_text(
+                "Stalls, spikes, throttling, sleep gaps, and Windows Event Log entries. \
+                 Click a row to zoom the charts around it and filter processes to ±10 s.",
+            );
+            ui.label(theme::caption("Click an event to inspect ±10 s"));
+            ui.add_space(6.0);
+            if ui
+                .add(
+                    egui::Button::new(format!("All ({total_all})"))
+                        .selected(self.event_filter.is_none()),
+                )
+                .clicked()
+            {
+                self.event_filter = None;
+            }
+            for (kind, count) in &counts {
+                let selected = self.event_filter.as_deref() == Some(kind.as_str());
+                let label = format!("{} ({count})", event_label(kind));
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new(label).color(if selected {
+                            theme::TEXT
+                        } else {
+                            event_color(kind)
+                        }))
+                        .selected(selected),
+                    )
+                    .clicked()
+                {
+                    self.event_filter = if selected { None } else { Some(kind.clone()) };
+                }
+            }
+        });
+
+        let filtered: Vec<Event> = filter_events(self.all_events(), self.event_filter.as_deref())
+            .into_iter()
+            .cloned()
+            .collect();
+        let shown_total = filtered.len();
+        let rows = if self.show_all_events {
+            &filtered[..]
+        } else {
+            &filtered[..shown_total.min(EVENTS_ROWS_SHOWN)]
+        };
+
+        let mut clicked_ts: Option<i64> = None;
+        let started_at = self.session.started_at;
+        ui.add_space(4.0);
+        egui_extras::TableBuilder::new(ui)
+            .id_salt(("events_table", self.session.id))
+            .striped(true)
+            .vscroll(false)
+            .sense(egui::Sense::click())
+            .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+            .column(egui_extras::Column::exact(80.0)) // time
+            .column(egui_extras::Column::exact(145.0)) // kind
+            .column(egui_extras::Column::exact(80.0)) // value
+            .column(egui_extras::Column::remainder().at_least(160.0).clip(true)) // detail
+            .header(22.0, |mut header| {
+                for label in ["Time", "Kind", "Value", "Detail"] {
+                    header.col(|ui| {
+                        ui.label(theme::caption(label));
+                    });
+                }
+            })
+            .body(|mut body| {
+                for ev in rows {
+                    let x = (ev.ts - started_at) as f64 / 1000.0;
+                    body.row(24.0, |mut tr| {
+                        tr.col(|ui| {
+                            ui.label(format!("{x:.1} s"))
+                                .on_hover_text(format_datetime(ev.ts));
+                        });
+                        tr.col(|ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                ui.label(RichText::new("┃").color(event_color(&ev.kind)));
+                                ui.add(egui::Label::new(event_label(&ev.kind)).truncate());
+                            });
+                        });
+                        tr.col(|ui| {
+                            ui.label(format_event_value(&ev.kind, ev.value));
+                        });
+                        tr.col(|ui| match ev.detail.as_deref().map(str::trim) {
+                            Some(detail) if !detail.is_empty() => {
+                                ui.add(egui::Label::new(detail).truncate())
+                                    .on_hover_text(detail);
+                            }
+                            _ => {
+                                ui.label(theme::caption("—"));
+                            }
+                        });
+                        let resp = tr
+                            .response()
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if resp.clicked() {
+                            clicked_ts = Some(ev.ts);
+                        }
+                    });
+                }
+            });
+
+        if shown_total > EVENTS_ROWS_SHOWN {
+            ui.add_space(4.0);
+            let label = if self.show_all_events {
+                "Show fewer".to_string()
+            } else {
+                format!("Show all {shown_total}")
+            };
+            if ui.small_button(label).clicked() {
+                self.show_all_events = !self.show_all_events;
+            }
+        }
+
+        if let Some(ts) = clicked_ts {
+            let event_x = self.chart_data.x_of(ts);
+            let end_x = self.chart_data.cpu.last().map_or(event_x, |p| p.x);
+            let (zoom, select) = event_focus_window(event_x, end_x);
+            self.follow = false;
+            self.restore_x = Some(zoom);
+            self.selection = Some(select);
+            ui.ctx().request_repaint();
+        }
+    }
+
     /// The per-process rows, re-aggregated only when something they depend
     /// on changed: straight away for a new selection (the user is looking
     /// for the result), at most every `PROCESS_TABLE_REFRESH` for new
@@ -1777,5 +1984,54 @@ mod tests {
         let empty = ChartData::new(0, &[]);
         assert!(ChartKind::Temperature.unavailable(&empty).is_some());
         assert!(ChartKind::Cpu.unavailable(&empty).is_none());
+    }
+
+    #[test]
+    fn event_values_format_with_kind_specific_units() {
+        assert_eq!(format_event_value("stall", 75.4), "75 ms");
+        assert_eq!(format_event_value("stall", 2350.0), "2.35 s");
+        assert_eq!(format_event_value("system_sleep", 125_000.0), "2m 05s");
+        assert_eq!(format_event_value("cpu_spike", 94.2), "94.2%");
+        assert_eq!(format_event_value("mem_spike", 91.0), "91.0%");
+        assert_eq!(format_event_value("cpu_throttle", 70.0), "70.0%");
+        assert_eq!(format_event_value("temp_spike", 86.5), "86.5 °C");
+        assert_eq!(format_event_value("eventlog_error", 2.0), "—");
+    }
+
+    #[test]
+    fn event_focus_window_clamps_to_session_bounds() {
+        // Middle of a 200 s session: ±30 s chart zoom, ±10 s process selection.
+        assert_eq!(
+            event_focus_window(100.0, 200.0),
+            ((70.0, 130.0), (90.0, 110.0))
+        );
+        // Near start: lower bound clamps to 0.
+        assert_eq!(event_focus_window(4.0, 200.0), ((0.0, 34.0), (0.0, 14.0)));
+        // Short 8 s session: both windows clamp cleanly inside [0, 8].
+        assert_eq!(event_focus_window(4.0, 8.0), ((0.0, 8.0), (0.0, 8.0)));
+    }
+
+    #[test]
+    fn filter_events_sorts_chronologically_and_respects_kind_filter() {
+        let ev = |id: i64, ts: i64, kind: &str| Event {
+            id,
+            session_id: 1,
+            ts,
+            kind: kind.into(),
+            value: 0.0,
+            detail: None,
+        };
+        let list = [
+            ev(2, 300, "stall"),
+            ev(1, 100, "cpu_spike"),
+            ev(3, 200, "stall"),
+        ];
+        let all: Vec<i64> = filter_events(&list, None).iter().map(|e| e.ts).collect();
+        assert_eq!(all, [100, 200, 300]);
+        let stalls: Vec<i64> = filter_events(&list, Some("stall"))
+            .iter()
+            .map(|e| e.ts)
+            .collect();
+        assert_eq!(stalls, [200, 300]);
     }
 }
