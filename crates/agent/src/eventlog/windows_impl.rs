@@ -2,15 +2,20 @@
 //! Windows 11 (2026-11-16) against `Get-WinEvent` for the same window — see
 //! the ignored `correlate_reads_real_event_log` test below.
 
+use std::collections::HashMap;
+
 use windows::core::PCWSTR;
 use windows::Win32::System::EventLog::{
-    EvtClose, EvtNext, EvtQuery, EvtQueryChannelPath, EvtQueryReverseDirection, EvtRender,
-    EvtRenderEventXml, EVT_HANDLE,
+    EvtClose, EvtFormatMessage, EvtFormatMessageEvent, EvtNext, EvtOpenPublisherMetadata, EvtQuery,
+    EvtQueryChannelPath, EvtQueryReverseDirection, EvtRender, EvtRenderEventXml, EVT_HANDLE,
 };
 
 use storage::NewEvent;
 
-use super::format::{extract_attr, extract_text, iso8601_utc, parse_iso8601_to_ms};
+use super::format::{
+    extract_attr, extract_event_data, extract_text, format_event_detail, iso8601_utc,
+    parse_iso8601_to_ms,
+};
 
 const CHANNELS: [&str; 2] = ["System", "Application"];
 /// Caps how much a single session's correlation can pull in — a long
@@ -33,13 +38,25 @@ pub fn correlate(started_at_ms: i64, ended_at_ms: i64) -> Vec<NewEvent> {
     ));
 
     let mut out = Vec::new();
+    // Cache publisher metadata handles across events so repeated entries from
+    // the same provider only open its message table once.
+    let mut publishers: HashMap<String, Option<EVT_HANDLE>> = HashMap::new();
     for channel in CHANNELS {
-        out.extend(correlate_channel(channel, &query_str));
+        out.extend(correlate_channel(channel, &query_str, &mut publishers));
+    }
+    for handle in publishers.into_values().flatten() {
+        unsafe {
+            let _ = EvtClose(handle);
+        }
     }
     out
 }
 
-fn correlate_channel(channel: &str, query_str: &[u16]) -> Vec<NewEvent> {
+fn correlate_channel(
+    channel: &str,
+    query_str: &[u16],
+    publishers: &mut HashMap<String, Option<EVT_HANDLE>>,
+) -> Vec<NewEvent> {
     let mut out = Vec::new();
     unsafe {
         let channel_wide = wide(channel);
@@ -66,7 +83,7 @@ fn correlate_channel(channel: &str, query_str: &[u16]) -> Vec<NewEvent> {
             }
             for raw in &raw_events[..returned as usize] {
                 let ev = EVT_HANDLE(*raw);
-                if let Some(event) = render_event(ev, channel) {
+                if let Some(event) = render_event(ev, channel, publishers) {
                     out.push(event);
                 }
                 let _ = EvtClose(ev);
@@ -80,7 +97,11 @@ fn correlate_channel(channel: &str, query_str: &[u16]) -> Vec<NewEvent> {
     out
 }
 
-fn render_event(ev: EVT_HANDLE, channel: &str) -> Option<NewEvent> {
+fn render_event(
+    ev: EVT_HANDLE,
+    channel: &str,
+    publishers: &mut HashMap<String, Option<EVT_HANDLE>>,
+) -> Option<NewEvent> {
     unsafe {
         let mut buffer_used = 0u32;
         let mut property_count = 0u32;
@@ -112,11 +133,60 @@ fn render_event(ev: EVT_HANDLE, channel: &str) -> Option<NewEvent> {
         }
 
         let xml = String::from_utf16_lossy(&buf);
-        parse_event_xml(&xml, channel)
+        parse_event_xml(&xml, channel, ev, publishers)
     }
 }
 
-fn parse_event_xml(xml: &str, channel: &str) -> Option<NewEvent> {
+fn format_provider_message(
+    ev: EVT_HANDLE,
+    provider: &str,
+    publishers: &mut HashMap<String, Option<EVT_HANDLE>>,
+) -> Option<String> {
+    let pub_handle = *publishers.entry(provider.to_string()).or_insert_with(|| {
+        let provider_wide = wide(provider);
+        unsafe {
+            EvtOpenPublisherMetadata(None, PCWSTR(provider_wide.as_ptr()), PCWSTR::null(), 0, 0)
+                .ok()
+        }
+    });
+    let pub_handle = pub_handle?;
+
+    unsafe {
+        let mut used = 0u32;
+        let _ = EvtFormatMessage(
+            Some(pub_handle),
+            Some(ev),
+            0,
+            None,
+            EvtFormatMessageEvent.0,
+            None,
+            &mut used,
+        );
+        if used == 0 {
+            return None;
+        }
+        let mut buf = vec![0u16; used as usize];
+        EvtFormatMessage(
+            Some(pub_handle),
+            Some(ev),
+            0,
+            None,
+            EvtFormatMessageEvent.0,
+            Some(&mut buf),
+            &mut used,
+        )
+        .ok()?;
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        Some(String::from_utf16_lossy(&buf[..len]))
+    }
+}
+
+fn parse_event_xml(
+    xml: &str,
+    channel: &str,
+    ev: EVT_HANDLE,
+    publishers: &mut HashMap<String, Option<EVT_HANDLE>>,
+) -> Option<NewEvent> {
     let level: i64 = extract_text(xml, "Level")?.parse().ok()?;
     let event_id = extract_text(xml, "EventID").unwrap_or_else(|| "?".to_string());
     let provider = extract_attr(xml, "Provider", "Name").unwrap_or_else(|| "unknown".to_string());
@@ -129,12 +199,19 @@ fn parse_event_xml(xml: &str, channel: &str) -> Option<NewEvent> {
         _ => "eventlog_warning",
     };
 
+    let message = format_provider_message(ev, &provider, publishers)
+        .filter(|m| !m.trim().is_empty())
+        .or_else(|| extract_event_data(xml));
+
     Some(NewEvent {
         ts,
         kind: kind.to_string(),
         value: level as f64,
-        detail: Some(format!(
-            "channel={channel} provider={provider} event_id={event_id}"
+        detail: Some(format_event_detail(
+            channel,
+            &provider,
+            &event_id,
+            message.as_deref(),
         )),
     })
 }

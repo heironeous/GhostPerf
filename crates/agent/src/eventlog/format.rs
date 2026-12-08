@@ -102,6 +102,94 @@ pub(super) fn extract_attr(xml: &str, tag: &str, attr: &str) -> Option<String> {
     Some(tag_str[attr_start..attr_end].to_string())
 }
 
+/// Maximum length of the formatted Event Log message stored in `Event::detail`.
+pub(super) const MAX_MESSAGE_CHARS: usize = 240;
+
+/// Extracts non-empty `<Data ...>value</Data>` entries inside `<EventData>`
+/// as a compact fallback when `EvtFormatMessage` has no publisher message
+/// template for an event.
+pub(super) fn extract_event_data(xml: &str) -> Option<String> {
+    let start = xml.find("<EventData")?;
+    let body_start = xml[start..].find('>')? + start + 1;
+    let body_end = xml[body_start..].find("</EventData>")? + body_start;
+    let mut rest = &xml[body_start..body_end];
+    let mut parts = Vec::new();
+
+    while let Some(tag_start) = rest.find("<Data") {
+        let after_tag = &rest[tag_start..];
+        let Some(tag_end) = after_tag.find('>') else {
+            break;
+        };
+        let header = &after_tag[..tag_end];
+        if header.ends_with('/') {
+            rest = &after_tag[tag_end + 1..];
+            continue;
+        }
+        let body = &after_tag[tag_end + 1..];
+        let Some(close) = body.find("</Data>") else {
+            break;
+        };
+        let raw_val = unescape_xml(body[..close].trim());
+        let val = raw_val.trim();
+        if !val.is_empty() {
+            if let Some(name) = extract_attr(&format!("{header}>"), "Data", "Name") {
+                if !name.is_empty() {
+                    parts.push(format!("{name}={val}"));
+                } else {
+                    parts.push(val.to_string());
+                }
+            } else {
+                parts.push(val.to_string());
+            }
+        }
+        rest = &body[close + "</Data>".len()..];
+    }
+
+    (!parts.is_empty()).then(|| parts.join(", "))
+}
+
+fn unescape_xml(s: &str) -> String {
+    s.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+}
+
+/// Collapses runs of whitespace/newlines into single spaces and truncates to
+/// `max_chars` (with an ellipsis) so Event Log descriptions fit cleanly in a
+/// single table row / hover tooltip.
+pub(super) fn clean_message(msg: &str, max_chars: usize) -> Option<String> {
+    let collapsed: String = msg.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    let count = collapsed.chars().count();
+    if count <= max_chars {
+        Some(collapsed)
+    } else if max_chars <= 1 {
+        Some("…".to_string())
+    } else {
+        let mut out: String = collapsed.chars().take(max_chars - 1).collect();
+        out.push('…');
+        Some(out)
+    }
+}
+
+/// Formats `Event::detail` for a Windows Event Log entry.
+pub(super) fn format_event_detail(
+    channel: &str,
+    provider: &str,
+    event_id: &str,
+    message: Option<&str>,
+) -> String {
+    let prefix = format!("{channel}/{provider} (ID {event_id})");
+    match message.and_then(|m| clean_message(m, MAX_MESSAGE_CHARS)) {
+        Some(msg) => format!("{prefix}: {msg}"),
+        None => prefix,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -215,6 +303,42 @@ mod tests {
         assert_eq!(
             extract_attr(xml, "Provider", "Name"),
             Some("right".to_string())
+        );
+    }
+
+    #[test]
+    fn extract_event_data_reads_named_and_unnamed_values() {
+        let xml = "<Event><EventData>\
+            <Data Name='Device'>\\Device\\Harddisk0\\DR0</Data>\
+            <Data Name='Empty'/>\
+            <Data>bad &amp; slow</Data>\
+        </EventData></Event>";
+        assert_eq!(
+            extract_event_data(xml).as_deref(),
+            Some("Device=\\Device\\Harddisk0\\DR0, bad & slow")
+        );
+        assert_eq!(extract_event_data("<Event><System/></Event>"), None);
+    }
+
+    #[test]
+    fn clean_message_collapses_whitespace_and_truncates_with_ellipsis() {
+        assert_eq!(clean_message("  \r\n\t ", 50), None);
+        assert_eq!(
+            clean_message("Display driver\r\n  nvlddmkm   stopped responding.", 100).as_deref(),
+            Some("Display driver nvlddmkm stopped responding.")
+        );
+        assert_eq!(clean_message("abcdefghij", 6).as_deref(), Some("abcde…"));
+    }
+
+    #[test]
+    fn format_event_detail_combines_source_and_cleaned_message() {
+        assert_eq!(
+            format_event_detail("System", "Display", "4101", Some("Driver\nreset.")),
+            "System/Display (ID 4101): Driver reset."
+        );
+        assert_eq!(
+            format_event_detail("System", "Disk", "153", None),
+            "System/Disk (ID 153)"
         );
     }
 }
