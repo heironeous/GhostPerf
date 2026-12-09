@@ -22,6 +22,19 @@ pub use linux_impl::PlatformCounters;
 #[cfg(target_os = "windows")]
 pub use windows_impl::PlatformCounters;
 
+/// Physical GPU adapter names for `sessions.host_info` (empty on non-Windows
+/// dev builds).
+pub fn gpu_names() -> Vec<String> {
+    #[cfg(target_os = "windows")]
+    {
+        windows_gpu::adapter_names()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Vec::new()
+    }
+}
+
 /// System-wide counters sampled once per tick, alongside cpu/mem/disk/net.
 #[derive(Debug, Clone, Default)]
 pub struct SystemCounters {

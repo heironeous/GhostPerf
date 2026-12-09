@@ -82,6 +82,13 @@ impl GpuTemps {
     }
 }
 
+/// Real physical GPU adapter names (deduplicated by PCI bus address), for
+/// recording machine context in `sessions.host_info`.
+pub fn adapter_names() -> Vec<String> {
+    let found = enumerate().unwrap_or_default();
+    thermal::unique_names(found.into_iter().map(|(_, name)| name).collect())
+}
+
 /// Real GPUs as `(LUID, adapter name)`, one per physical device.
 ///
 /// DXGI lists the same GPU more than once when a virtual display driver

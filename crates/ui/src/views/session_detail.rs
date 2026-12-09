@@ -974,11 +974,20 @@ impl DetailView {
                             self.session.ended_at
                         },
                     );
-                    ui.label(theme::caption(format!(
+                    let meta = ui.label(theme::caption(format!(
                         "Session #{}  ·  {}  ·  {duration}",
                         self.session.id,
                         format_datetime(self.session.started_at)
                     )));
+                    if let Some(host) = self
+                        .session
+                        .host_info
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        meta.on_hover_text(host);
+                    }
                     if live {
                         // Not wrapped: the line wraps around it instead, so
                         // the dot stays with its word.

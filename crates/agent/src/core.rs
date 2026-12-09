@@ -1,13 +1,15 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use storage::{MetricSample, NewEvent, PendingData, Store};
+use sysinfo::{CpuRefreshKind, MemoryRefreshKind, RefreshKind, System};
 
 use crate::eventlog;
 use crate::live::LiveSettings;
 use crate::now_millis;
+use crate::platform;
 use crate::thermal_watch::ThermalWatch;
 use agent_config::AgentConfig;
 
@@ -151,7 +153,7 @@ pub fn run(
                 } else {
                     let started_at = now_millis();
                     store
-                        .start_session(started_at, label.as_deref(), Some(host_info().as_str()))
+                        .start_session(started_at, label.as_deref(), Some(host_info()))
                         .map_err(anyhow::Error::from)
                         .map(|id| {
                             current_session = Some((id, started_at));
@@ -447,8 +449,71 @@ fn pending_data(
     }
 }
 
-fn host_info() -> String {
-    format!("{} {}", std::env::consts::OS, std::env::consts::ARCH)
+/// Captures machine context once per agent process (OS build, arch, CPU model
+/// & logical core count, total RAM, and physical GPU names) to store on every
+/// session row so archived and exported recordings are self-describing.
+fn host_info() -> &'static str {
+    static INFO: OnceLock<String> = OnceLock::new();
+    INFO.get_or_init(|| {
+        let sys = System::new_with_specifics(
+            RefreshKind::new()
+                .with_cpu(CpuRefreshKind::new())
+                .with_memory(MemoryRefreshKind::new().with_ram()),
+        );
+        let os = System::long_os_version().or_else(System::name);
+        let cpu = sys
+            .cpus()
+            .first()
+            .map(|c| c.brand().trim().to_string())
+            .filter(|s| !s.is_empty());
+        let gpus = platform::gpu_names();
+        format_host_info(
+            os.as_deref(),
+            std::env::consts::ARCH,
+            cpu.as_deref(),
+            sys.cpus().len(),
+            sys.total_memory(),
+            &gpus,
+        )
+    })
+}
+
+fn format_host_info(
+    os: Option<&str>,
+    arch: &str,
+    cpu: Option<&str>,
+    logical_cores: usize,
+    total_ram_bytes: u64,
+    gpus: &[String],
+) -> String {
+    let mut parts = Vec::new();
+    let os_str = os
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(std::env::consts::OS);
+    parts.push(format!("{os_str} ({arch})"));
+
+    match (cpu.map(str::trim).filter(|s| !s.is_empty()), logical_cores) {
+        (Some(brand), n) if n > 0 => parts.push(format!("{brand} ({n} logical cores)")),
+        (Some(brand), _) => parts.push(brand.to_string()),
+        (None, n) if n > 0 => parts.push(format!("{n} logical cores")),
+        _ => {}
+    }
+
+    if total_ram_bytes > 0 {
+        let gib = total_ram_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+        if (gib - gib.round()).abs() < 0.05 {
+            parts.push(format!("{:.0} GB RAM", gib.round()));
+        } else {
+            parts.push(format!("{gib:.1} GB RAM"));
+        }
+    }
+
+    if !gpus.is_empty() {
+        parts.push(gpus.join(", "));
+    }
+
+    parts.join(" · ")
 }
 
 #[cfg(test)]
@@ -992,5 +1057,35 @@ mod tests {
         drop(readonly);
         drop(writable);
         remove_db(&db_path);
+    }
+
+    #[test]
+    fn format_host_info_combines_os_cpu_ram_and_gpus() {
+        let info = format_host_info(
+            Some("Windows 11 Pro 24H2 (26100)"),
+            "x86_64",
+            Some("12th Gen Intel(R) Core(TM) i7-12700KF"),
+            20,
+            64 * 1024 * 1024 * 1024,
+            &["NVIDIA GeForce RTX 3060 Ti".to_string()],
+        );
+        assert_eq!(
+            info,
+            "Windows 11 Pro 24H2 (26100) (x86_64) · 12th Gen Intel(R) Core(TM) i7-12700KF \
+             (20 logical cores) · 64 GB RAM · NVIDIA GeForce RTX 3060 Ti"
+        );
+    }
+
+    #[test]
+    fn format_host_info_omits_missing_hardware_fields_cleanly() {
+        let info = format_host_info(None, "x86_64", None, 0, 0, &[]);
+        assert_eq!(info, format!("{} (x86_64)", std::env::consts::OS));
+    }
+
+    #[test]
+    fn live_host_info_includes_real_machine_context() {
+        let info = host_info();
+        assert!(info.contains("logical cores"), "{info}");
+        assert!(info.contains("GB RAM"), "{info}");
     }
 }
