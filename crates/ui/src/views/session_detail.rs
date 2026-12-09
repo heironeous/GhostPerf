@@ -43,6 +43,11 @@ const EVENTS_ROWS_SHOWN: usize = 15;
 const EVENT_SELECT_HALF_SECS: f64 = 10.0;
 const EVENT_ZOOM_HALF_SECS: f64 = 30.0;
 
+/// Minimum width (seconds) of a brush selection on the timeline before we
+/// treat it as a real range and zoom the charts to it, so a tiny click or
+/// 1-pixel twitch doesn't collapse the charts to a zero-width sliver.
+const MIN_TIMELINE_SELECTION_SECS: f64 = 0.05;
+
 /// The per-process table's rows, and what they were computed from.
 struct ProcessTable {
     sample_count: usize,
@@ -222,6 +227,55 @@ impl ChartKind {
 /// choice carries over to the next session opened.
 fn shown_charts_id() -> egui::Id {
     egui::Id::unique("ghostperf-shown-charts")
+}
+
+/// Stable `Plot` ID for a chart in a session, so `chart_controls` can inspect
+/// whether any chart has been panned/zoomed and `Reset zoom` can clear hidden
+/// charts' memory too.
+fn chart_plot_id(session_id: i64, kind: ChartKind) -> egui::Id {
+    egui::Id::unique(("ghostperf-chart", session_id, kind.title()))
+}
+
+fn timeline_plot_id(session_id: i64) -> egui::Id {
+    egui::Id::unique(("ghostperf-timeline", session_id))
+}
+
+/// Discards the current pass so egui immediately re-runs layout/paint within
+/// the same frame (e.g. when a lower chart or the timeline changes the shared
+/// x range after upper charts already drew). Falls back to `request_repaint`
+/// if `max_passes` is already exhausted.
+fn request_sync_pass(ctx: &egui::Context, reason: &'static str) {
+    ctx.request_discard(reason);
+    if !ctx.will_discard() {
+        ctx.request_repaint();
+    }
+}
+
+/// Full-session x span `(first_x, last_x)` with a minimum 1 s width so
+/// single-sample sessions still have a valid non-empty plot range.
+fn session_x_range(data: &ChartData) -> Option<(f64, f64)> {
+    let first = data.cpu.first()?.x;
+    let last = data.cpu.last()?.x;
+    Some((first, last.max(first + 1.0)))
+}
+
+/// Orders `(start, end)`, clamps to `session_x` when known, and ignores
+/// sub-threshold ranges so an accidental click doesn't zoom to zero width.
+fn timeline_selection_range(
+    start: f64,
+    end: f64,
+    session_x: Option<(f64, f64)>,
+) -> Option<(f64, f64)> {
+    let (mut lo, mut hi) = if start <= end {
+        (start, end)
+    } else {
+        (end, start)
+    };
+    if let Some((min_x, max_x)) = session_x {
+        lo = lo.clamp(min_x, max_x);
+        hi = hi.clamp(min_x, max_x);
+    }
+    (hi - lo >= MIN_TIMELINE_SELECTION_SECS).then_some((lo, hi))
 }
 
 /// The CPU chart's hover. Every per-processor line has the same name, so
@@ -591,18 +645,33 @@ fn percent_axis_label(mark: egui_plot::GridMark, range: &std::ops::RangeInclusiv
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum TimelineAction {
+    None,
+    Selected(f64, f64),
+    Cleared,
+}
+
 /// The timeline strip under the charts: CPU over the whole session, where
 /// dragging selects a time range (`selection`, in seconds since the start)
-/// for the process table. A free function over the fields it changes, so
-/// `DetailView::charts` can call it while it still borrows the chart data.
+/// that zooms all charts and filters the process table. A free function over
+/// the fields it changes, so `DetailView::charts` can call it while it still
+/// borrows the chart data.
 fn timeline(
     ui: &mut egui::Ui,
     session_id: i64,
     points: &[PlotPoint],
+    session_x: Option<(f64, f64)>,
     selection: &mut Option<(f64, f64)>,
     drag_start: &mut Option<f64>,
-) {
-    let response = Plot::new(("timeline", session_id))
+) -> TimelineAction {
+    let mut action = TimelineAction::None;
+    let plot = Plot::new(("timeline", session_id)).id(timeline_plot_id(session_id));
+    let plot = match session_x {
+        Some((lo, hi)) => plot.include_x(lo).include_x(hi),
+        None => plot,
+    };
+    let response = plot
         .height(TIMELINE_HEIGHT)
         .show_background(false)
         .show_axes([true, true])
@@ -640,28 +709,43 @@ fn timeline(
             }
 
             let plot_response = plot_ui.response();
+            // Use `press_origin`/`latest_pos` with `plot_from_screen` directly
+            // instead of `plot_ui.pointer_coordinate()`, which subtracts
+            // `drag_delta()` assuming the plot itself is panning (here
+            // `allow_drag` is false, so subtracting `drag_delta` made fast or
+            // single-frame drags collapse back to the drag start).
+            let pointer_x = |pos: egui::Pos2| plot_ui.plot_from_screen(pos).x;
             if plot_response.drag_started() {
-                *drag_start = plot_ui.pointer_coordinate().map(|p| p.x);
+                *drag_start = plot_ui
+                    .ctx()
+                    .input(|i| i.pointer.press_origin().or_else(|| i.pointer.latest_pos()))
+                    .map(pointer_x);
             }
-            if plot_response.dragged() {
-                if let (Some(start), Some(cur)) = (*drag_start, plot_ui.pointer_coordinate()) {
-                    *selection = Some(if start <= cur.x {
-                        (start, cur.x)
-                    } else {
-                        (cur.x, start)
-                    });
+            if plot_response.dragged() || plot_response.drag_stopped() {
+                let cur_x = plot_ui
+                    .ctx()
+                    .input(|i| i.pointer.latest_pos())
+                    .map(pointer_x);
+                if let (Some(start), Some(cur)) = (*drag_start, cur_x) {
+                    if let Some(range) = timeline_selection_range(start, cur, session_x) {
+                        if *selection != Some(range) {
+                            *selection = Some(range);
+                            action = TimelineAction::Selected(range.0, range.1);
+                        }
+                    }
                 }
             }
             if plot_response.drag_stopped() {
                 *drag_start = None;
             }
-            if plot_response.double_clicked() {
-                *selection = None;
+            if plot_response.double_clicked() && selection.take().is_some() {
+                action = TimelineAction::Cleared;
             }
         });
-    response
-        .response
-        .on_hover_text("Drag to pick a time range for the process list; double-click to clear it");
+    response.response.on_hover_text(
+        "Drag to zoom all charts and filter the process list; double-click to clear and reset",
+    );
+    action
 }
 
 /// Shows `path` selected in Explorer (its folder elsewhere).
@@ -1223,10 +1307,45 @@ impl DetailView {
         stat_tiles(ui, &stats);
     }
 
-    /// The chart toggles, and while live, following or "Jump to live".
+    /// Whether any visible chart has been panned or zoomed away from its
+    /// default bounds, or a timeline selection is active (for enabling the
+    /// "Reset zoom" button).
+    fn charts_are_modified(&self, ctx: &egui::Context, shown: &ShownCharts) -> bool {
+        if self.selection.is_some() {
+            return true;
+        }
+        let following = self.live.is_some() && self.follow;
+        for kind in CHARTS {
+            if !shown[kind.index()] || kind.unavailable(&self.chart_data).is_some() {
+                continue;
+            }
+            if let Some(mem) =
+                egui_plot::PlotMemory::load(ctx, chart_plot_id(self.session.id, kind))
+            {
+                if !mem.auto_bounds.y || (!following && !mem.auto_bounds.x) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Resets all charts back to their original bounds and clears any timeline
+    /// selection so the charts, timeline strip, and process list stay in sync.
+    fn reset_all_charts(&mut self, ctx: &egui::Context, reason: &'static str) {
+        self.reset_bounds = true;
+        self.restore_x = None;
+        self.selection = None;
+        self.drag_start = None;
+        request_sync_pass(ctx, reason);
+    }
+
+    /// The chart toggles, reset-zoom button, and while live, following or
+    /// "Jump to live".
     fn chart_controls(&mut self, ui: &mut egui::Ui) {
         let id = shown_charts_id();
         let mut shown: ShownCharts = ui.data(|d| d.get_temp(id)).unwrap_or(DEFAULT_SHOWN);
+        let charts_modified = self.charts_are_modified(ui.ctx(), &shown);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             for kind in CHARTS {
@@ -1261,12 +1380,12 @@ impl DetailView {
                     });
                 }
             }
-            if self.live.is_some() {
-                let trailing = Trailing::new(ui, "follow-state");
-                if !trailing.fits(ui) {
-                    ui.end_row();
-                }
-                trailing.show_right(ui, |ui| {
+            let trailing = Trailing::new(ui, "chart-view-controls");
+            if !trailing.fits(ui) {
+                ui.end_row();
+            }
+            trailing.show_right(ui, |ui| {
+                if self.live.is_some() {
                     if self.follow {
                         ui.label(theme::caption(format!(
                             "Following the last {:.0} minutes",
@@ -1279,9 +1398,23 @@ impl DetailView {
                         .clicked()
                     {
                         self.follow = true;
+                        self.reset_bounds = true;
+                        self.restore_x = None;
+                        request_sync_pass(ui.ctx(), "jump to live");
                     }
-                });
-            }
+                }
+                let reset_btn = ui.add_enabled(charts_modified, egui::Button::new("Reset zoom"));
+                let reset_btn = if charts_modified {
+                    reset_btn.on_hover_text(
+                        "Reset all charts and clear any timeline selection (or double-click any chart)",
+                    )
+                } else {
+                    reset_btn.on_disabled_hover_text("Charts are already at their original range")
+                };
+                if reset_btn.clicked() {
+                    self.reset_all_charts(ui.ctx(), "reset chart zoom");
+                }
+            });
         });
         ui.data_mut(|d| d.insert_temp(id, shown));
     }
@@ -1299,6 +1432,16 @@ impl DetailView {
             .data(|d| d.get_temp(shown_charts_id()))
             .unwrap_or(DEFAULT_SHOWN);
         let session_id = self.session.id;
+        let was_modified = self.charts_are_modified(ui.ctx(), &shown);
+        if reset {
+            // Clear hidden charts' memory too so re-enabling a previously
+            // zoomed chart starts at the reset bounds.
+            ui.ctx().data_mut(|data| {
+                for kind in CHARTS {
+                    data.remove::<egui_plot::PlotMemory>(chart_plot_id(session_id, kind));
+                }
+            });
+        }
         let link_group = egui::Id::unique(("ghostperf-link", session_id));
         // Field by field rather than `all_events()`, which would borrow all
         // of `self` and rule out updating `selection` below.
@@ -1308,6 +1451,7 @@ impl DetailView {
             .chain(self.live.iter().flat_map(|l| &l.pending_events))
             .collect();
         let data = &self.chart_data;
+        let session_x = session_x_range(data);
         let x_of = |ts: i64| data.x_of(ts);
         let kinds: Vec<ChartKind> = CHARTS
             .into_iter()
@@ -1326,23 +1470,48 @@ impl DetailView {
             (&data.perf[perf_from..], &data.perf_freq_mhz[perf_from..]);
         let constant_sensors = data.temps.constant_sensors();
 
-        // Set by `watch` below when a chart comes back from the user with a
-        // different x range than following gave it.
-        let moved: std::cell::Cell<Option<(f64, f64)>> = Default::default();
+        // Track x-bounds across all stacked charts in this pass. `egui_plot`'s
+        // `link_axis` only propagates changes forward to charts drawn *after*
+        // the one the user interacted with; when a lower chart (or the bottom
+        // x-axis) moves, upper charts keep their previous x range until the
+        // next pass. Detecting any divergence here lets us discard this pass
+        // and re-run immediately so every chart paints in exact lockstep.
+        let active_set_x: std::cell::Cell<Option<(f64, f64)>> = std::cell::Cell::new(set_x);
+        let moved_from_follow: std::cell::Cell<Option<(f64, f64)>> = Default::default();
+        let first_x: std::cell::Cell<Option<(f64, f64)>> = Default::default();
+        let desynced: std::cell::Cell<bool> = Default::default();
+        let double_clicked: std::cell::Cell<bool> = Default::default();
         let watch = |response: egui_plot::PlotResponse<()>| {
-            if let Some(set) = follow_x {
-                let bounds = response.transform.bounds();
-                let got = (bounds.min()[0], bounds.max()[0]);
-                if live::bounds_moved(set, got) {
-                    moved.set(Some(got));
+            if response.response.double_clicked() {
+                double_clicked.set(true);
+            }
+            let bounds = response.transform.bounds();
+            let got = (bounds.min()[0], bounds.max()[0]);
+            if let Some(target) = active_set_x.get() {
+                if live::bounds_moved(target, got) {
+                    // Stop forcing `target` onto subsequent charts so
+                    // `link_axis` carries the user's new range to them
+                    // instead of clobbering it back.
+                    active_set_x.set(None);
+                    if follow_x.is_some() {
+                        moved_from_follow.set(Some(got));
+                    }
+                    if first_x.get().is_some() {
+                        desynced.set(true);
+                    }
                 }
+            }
+            match first_x.get() {
+                None => first_x.set(Some(got)),
+                Some(first) if live::bounds_moved(first, got) => desynced.set(true),
+                _ => {}
             }
         };
 
         // Called last in every chart: its event markers, and while following
-        // (or restoring the user's range) its x range.
+        // (or applying an explicit zoom) its x range.
         let add_events = |plot_ui: &mut egui_plot::PlotUi| {
-            if let Some((lo, hi)) = set_x {
+            if let Some((lo, hi)) = active_set_x.get() {
                 plot_ui.set_plot_bounds_x(lo..=hi);
             }
             for e in &events {
@@ -1368,8 +1537,15 @@ impl DetailView {
         let last = kinds.last().copied();
         let chart = |kind: ChartKind, fmt: fn(f64) -> String| {
             let event_kinds = event_kinds.clone();
-            let plot = Plot::new((kind.title(), session_id));
+            let plot = Plot::new((kind.title(), session_id)).id(chart_plot_id(session_id, kind));
             let plot = if reset { plot.reset() } else { plot };
+            // Share the full session x span during auto-bounds so optional
+            // series that start later or end earlier (GPU, CPU speed, temps)
+            // still align with the other charts.
+            let plot = match (session_x, follow_x) {
+                (Some((lo, hi)), None) => plot.include_x(lo).include_x(hi),
+                _ => plot,
+            };
             plot.height(PLOT_HEIGHT)
                 .allow_scroll(false)
                 .show_background(false)
@@ -1575,10 +1751,20 @@ impl DetailView {
             }
         }
         self.show_cores = show_cores;
-        if let Some(range) = moved.get() {
+        if let Some(range) = moved_from_follow.get() {
             log::info!("chart moved to {range:?}; no longer following");
             self.follow = false;
-            self.restore_x = Some(range);
+            // Re-run with `from_x = None` so history before the trailing follow
+            // window is drawn immediately and upper charts match `range`.
+            request_sync_pass(ui.ctx(), "pause live follow after chart move");
+        } else if double_clicked.get() {
+            // Reset every chart's X and Y (not only the clicked chart's Y) and
+            // clear any timeline selection to match.
+            self.reset_all_charts(ui.ctx(), "reset all charts on double-click");
+        } else if desynced.get() {
+            request_sync_pass(ui.ctx(), "sync linked chart x-bounds");
+        } else if self.charts_are_modified(ui.ctx(), &shown) != was_modified {
+            request_sync_pass(ui.ctx(), "update reset zoom button");
         }
 
         // Timeline strip: drag is reserved entirely for brush selection (see
@@ -1595,6 +1781,7 @@ impl DetailView {
         // isn't pinned by follow mode either, so a live session's strip keeps
         // growing with it.
         ui.add_space(10.0);
+        let mut clear_clicked = false;
         // Wrapped: on one line, the hint set the card's width, and a narrow
         // window cut off the card's right side.
         ui.horizontal_wrapped(|ui| {
@@ -1602,24 +1789,44 @@ impl DetailView {
             match self.selection {
                 Some((a, b)) => {
                     ui.label(theme::caption(format!("Selected {a:.1} s – {b:.1} s")));
-                    if ui.small_button("Clear").clicked() {
+                    if ui
+                        .small_button("Clear")
+                        .on_hover_text("Clear selection and reset chart zoom")
+                        .clicked()
+                    {
                         self.selection = None;
+                        clear_clicked = true;
                     }
                 }
                 None => {
                     ui.label(theme::caption(
-                        "Drag across it to see which processes were busy then",
+                        "Drag across it to zoom the charts and filter the process list",
                     ));
                 }
             }
         });
-        timeline(
+        let timeline_action = timeline(
             ui,
             session_id,
-            &data.cpu,
+            &self.chart_data.cpu,
+            session_x,
             &mut self.selection,
             &mut self.drag_start,
         );
+        match timeline_action {
+            TimelineAction::Selected(a, b) => {
+                self.follow = false;
+                self.restore_x = Some((a, b));
+                request_sync_pass(ui.ctx(), "zoom charts to timeline selection");
+            }
+            TimelineAction::Cleared => {
+                self.reset_all_charts(ui.ctx(), "reset charts after clearing timeline selection");
+            }
+            TimelineAction::None if clear_clicked => {
+                self.reset_all_charts(ui.ctx(), "reset charts after clearing timeline selection");
+            }
+            TimelineAction::None => {}
+        }
     }
 
     /// Filterable table of recorded (and live-buffered) events showing time,
@@ -1761,7 +1968,7 @@ impl DetailView {
             self.follow = false;
             self.restore_x = Some(zoom);
             self.selection = Some(select);
-            ui.ctx().request_repaint();
+            request_sync_pass(ui.ctx(), "zoom charts to clicked event");
         }
     }
 
@@ -2257,5 +2464,533 @@ mod tests {
         assert_eq!(format_signed_count(Some(-3)), "-3");
         assert_eq!(format_signed_count(Some(0)), "0");
         assert_eq!(format_signed_count(None), "—");
+    }
+
+    #[test]
+    fn timeline_selection_orders_clamps_and_rejects_tiny_drags() {
+        assert_eq!(
+            timeline_selection_range(30.0, 10.0, Some((0.0, 100.0))),
+            Some((10.0, 30.0))
+        );
+        assert_eq!(
+            timeline_selection_range(-15.0, 120.0, Some((0.0, 100.0))),
+            Some((0.0, 100.0))
+        );
+        assert_eq!(
+            timeline_selection_range(20.0, 20.01, Some((0.0, 100.0))),
+            None,
+            "tiny twitch should not collapse charts"
+        );
+        assert_eq!(
+            timeline_selection_range(-10.0, -2.0, Some((0.0, 100.0))),
+            None,
+            "entirely outside session clamps to zero width"
+        );
+    }
+
+    #[test]
+    fn session_x_range_returns_span_with_minimum_width() {
+        let empty = ChartData::new(0, &[]);
+        assert_eq!(session_x_range(&empty), None);
+
+        let one = ChartData::new(1000, &[test_sample(1000, 10.0)]);
+        assert_eq!(session_x_range(&one), Some((0.0, 1.0)));
+
+        let multi = ChartData::new(1000, &[test_sample(1000, 10.0), test_sample(101_000, 20.0)]);
+        assert_eq!(session_x_range(&multi), Some((0.0, 100.0)));
+    }
+
+    fn test_sample(ts: i64, cpu_pct: f32) -> MetricSample {
+        MetricSample {
+            ts,
+            cpu_pct,
+            cpu_per_core_pct: Vec::new(),
+            mem_used_mb: 8_000.0,
+            mem_available_mb: 8_000.0,
+            disk_read_bps: 1_000_000.0,
+            disk_write_bps: 500_000.0,
+            net_rx_bps: 200_000.0,
+            net_tx_bps: 100_000.0,
+            context_switches_per_sec: 1000.0,
+            page_faults_per_sec: 100.0,
+            gpu_pct: None,
+            disk_queue_len: None,
+            temps: Vec::new(),
+            cpu_perf: None,
+            top_processes: Vec::new(),
+        }
+    }
+
+    fn test_detail_view(session_id: i64, secs: usize, live: bool) -> DetailView {
+        let started_at = 1_000_000;
+        let metrics: Vec<MetricSample> = (0..=secs)
+            .map(|s| test_sample(started_at + (s as i64) * 1000, (s % 100) as f32))
+            .collect();
+        let ended_at = (!live).then_some(started_at + (secs as i64) * 1000);
+        let session = Session {
+            id: session_id,
+            started_at,
+            ended_at,
+            label: Some("Test".into()),
+            host_info: None,
+        };
+        let chart_data = ChartData::new(started_at, &metrics);
+        DetailView {
+            session,
+            metrics,
+            events: Vec::new(),
+            chart_data,
+            process_table: None,
+            show_all_processes: false,
+            process_sort: ProcessSort::PeakCpu,
+            process_sort_desc: true,
+            event_filter: None,
+            show_all_events: false,
+            selection: None,
+            drag_start: None,
+            renaming: None,
+            export_status: None,
+            status: None,
+            delete_confirm: false,
+            live: live.then(|| LiveFeed {
+                last_event_id: 0,
+                buffered_events: Vec::new(),
+                pending_events: Vec::new(),
+                last_poll: Instant::now(),
+            }),
+            follow: true,
+            restore_x: None,
+            reset_bounds: false,
+            show_cores: false,
+        }
+    }
+
+    fn run_charts_frame(
+        ctx: &egui::Context,
+        view: &mut DetailView,
+        events: Vec<egui::Event>,
+        time: f64,
+    ) {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1000.0, 1200.0),
+            )),
+            events,
+            time: Some(time),
+            ..Default::default()
+        };
+        let output = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                view.chart_controls(ui);
+                view.charts(ui);
+            });
+        });
+        output.drop_without_applying_deltas();
+    }
+
+    fn chart_x_bounds(ctx: &egui::Context, session_id: i64, kind: ChartKind) -> (f64, f64) {
+        let mem = egui_plot::PlotMemory::load(ctx, chart_plot_id(session_id, kind))
+            .expect("plot memory should exist after rendering");
+        let b = mem.bounds();
+        (b.min()[0], b.max()[0])
+    }
+
+    fn chart_mem(ctx: &egui::Context, session_id: i64, kind: ChartKind) -> egui_plot::PlotMemory {
+        egui_plot::PlotMemory::load(ctx, chart_plot_id(session_id, kind))
+            .expect("plot memory should exist after rendering")
+    }
+
+    #[test]
+    fn dragging_bottom_chart_syncs_all_charts_in_same_frame() {
+        let ctx = egui::Context::default();
+        let mut view = test_detail_view(101, 100, false);
+        run_charts_frame(&ctx, &mut view, Vec::new(), 0.0);
+
+        let initial = chart_x_bounds(&ctx, 101, ChartKind::Cpu);
+        for kind in [ChartKind::Memory, ChartKind::Disk, ChartKind::Network] {
+            assert!(!live::bounds_moved(
+                initial,
+                chart_x_bounds(&ctx, 101, kind)
+            ));
+        }
+
+        // Drag the bottom (Network) chart horizontally: charts above it must
+        // move in sync on that very same frame without waiting for another input.
+        let net_rect = *chart_mem(&ctx, 101, ChartKind::Network).transform().frame();
+        let p0 = net_rect.center();
+        let p1 = egui::pos2(p0.x - 120.0, p0.y);
+        run_charts_frame(
+            &ctx,
+            &mut view,
+            vec![
+                egui::Event::PointerMoved(p0),
+                egui::Event::PointerButton {
+                    pos: p0,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            0.1,
+        );
+        run_charts_frame(&ctx, &mut view, vec![egui::Event::PointerMoved(p1)], 0.2);
+        run_charts_frame(
+            &ctx,
+            &mut view,
+            vec![egui::Event::PointerButton {
+                pos: p1,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            0.3,
+        );
+
+        let net_x = chart_x_bounds(&ctx, 101, ChartKind::Network);
+        assert!(
+            live::bounds_moved(initial, net_x),
+            "dragging Network should move its x range"
+        );
+        for kind in [ChartKind::Cpu, ChartKind::Memory, ChartKind::Disk] {
+            let x = chart_x_bounds(&ctx, 101, kind);
+            assert!(
+                !live::bounds_moved(net_x, x),
+                "{kind:?} x bounds {x:?} did not stay synced with Network {net_x:?}"
+            );
+        }
+        assert!(view.charts_are_modified(&ctx, &DEFAULT_SHOWN));
+    }
+
+    #[test]
+    fn dragging_chart_while_live_following_pauses_follow_and_syncs_all_charts() {
+        let ctx = egui::Context::default();
+        let mut view = test_detail_view(102, 400, true);
+        run_charts_frame(&ctx, &mut view, Vec::new(), 0.0);
+
+        assert!(view.follow);
+        let follow_x = (100.0, 400.0);
+        for kind in [
+            ChartKind::Cpu,
+            ChartKind::Memory,
+            ChartKind::Disk,
+            ChartKind::Network,
+        ] {
+            assert!(!live::bounds_moved(
+                follow_x,
+                chart_x_bounds(&ctx, 102, kind)
+            ));
+        }
+
+        let disk_rect = *chart_mem(&ctx, 102, ChartKind::Disk).transform().frame();
+        let p0 = disk_rect.center();
+        let p1 = egui::pos2(p0.x + 150.0, p0.y);
+        run_charts_frame(
+            &ctx,
+            &mut view,
+            vec![
+                egui::Event::PointerMoved(p0),
+                egui::Event::PointerButton {
+                    pos: p0,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            0.1,
+        );
+        run_charts_frame(&ctx, &mut view, vec![egui::Event::PointerMoved(p1)], 0.2);
+
+        assert!(!view.follow, "panning a chart should pause live follow");
+        let disk_x = chart_x_bounds(&ctx, 102, ChartKind::Disk);
+        assert!(live::bounds_moved(follow_x, disk_x));
+        for kind in [ChartKind::Cpu, ChartKind::Memory, ChartKind::Network] {
+            let x = chart_x_bounds(&ctx, 102, kind);
+            assert!(
+                !live::bounds_moved(disk_x, x),
+                "{kind:?} x bounds {x:?} did not sync with Disk {disk_x:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn selecting_timeline_range_zooms_all_charts_and_double_click_resets() {
+        let ctx = egui::Context::default();
+        let mut view = test_detail_view(103, 100, false);
+        run_charts_frame(&ctx, &mut view, Vec::new(), 0.0);
+
+        let initial = chart_x_bounds(&ctx, 103, ChartKind::Cpu);
+        let tl_mem = egui_plot::PlotMemory::load(&ctx, timeline_plot_id(103))
+            .expect("timeline plot memory should exist");
+        let tl_transform = tl_mem.transform();
+        let y = tl_transform.frame().center().y;
+        let p0 = egui::pos2(tl_transform.position_from_point_x(25.0), y);
+        let p1 = egui::pos2(tl_transform.position_from_point_x(60.0), y);
+
+        run_charts_frame(
+            &ctx,
+            &mut view,
+            vec![
+                egui::Event::PointerMoved(p0),
+                egui::Event::PointerButton {
+                    pos: p0,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            0.1,
+        );
+        run_charts_frame(&ctx, &mut view, vec![egui::Event::PointerMoved(p1)], 0.2);
+        run_charts_frame(
+            &ctx,
+            &mut view,
+            vec![egui::Event::PointerButton {
+                pos: p1,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            0.3,
+        );
+
+        let sel = view.selection.expect("timeline drag should set selection");
+        assert!(
+            (sel.0 - 25.0).abs() < 2.0 && (sel.1 - 60.0).abs() < 2.0,
+            "{sel:?}"
+        );
+        for kind in [
+            ChartKind::Cpu,
+            ChartKind::Memory,
+            ChartKind::Disk,
+            ChartKind::Network,
+        ] {
+            let x = chart_x_bounds(&ctx, 103, kind);
+            assert!(
+                !live::bounds_moved(sel, x),
+                "{kind:?} did not zoom to timeline selection {sel:?}: got {x:?}"
+            );
+        }
+
+        // Double-clicking the timeline clears the selection and resets all charts.
+        let mid = tl_transform.frame().center();
+        for t in [0.5, 0.55] {
+            run_charts_frame(
+                &ctx,
+                &mut view,
+                vec![
+                    egui::Event::PointerMoved(mid),
+                    egui::Event::PointerButton {
+                        pos: mid,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                t,
+            );
+            run_charts_frame(
+                &ctx,
+                &mut view,
+                vec![egui::Event::PointerButton {
+                    pos: mid,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                t + 0.02,
+            );
+        }
+        assert_eq!(view.selection, None);
+        for kind in [
+            ChartKind::Cpu,
+            ChartKind::Memory,
+            ChartKind::Disk,
+            ChartKind::Network,
+        ] {
+            let mem = chart_mem(&ctx, 103, kind);
+            assert_eq!(mem.auto_bounds, egui::Vec2b::TRUE, "{kind:?} should reset");
+            let x = (mem.bounds().min()[0], mem.bounds().max()[0]);
+            assert!(!live::bounds_moved(initial, x));
+        }
+    }
+
+    #[test]
+    fn reset_restores_all_charts_x_and_y_including_on_double_click() {
+        let ctx = egui::Context::default();
+        let mut view = test_detail_view(104, 100, false);
+        run_charts_frame(&ctx, &mut view, Vec::new(), 0.0);
+        let initial = chart_x_bounds(&ctx, 104, ChartKind::Cpu);
+
+        // Drag CPU diagonally so CPU's Y is also shifted away from auto-bounds.
+        let cpu_rect = *chart_mem(&ctx, 104, ChartKind::Cpu).transform().frame();
+        let p0 = cpu_rect.center();
+        let p1 = egui::pos2(p0.x - 100.0, p0.y - 30.0);
+        run_charts_frame(
+            &ctx,
+            &mut view,
+            vec![
+                egui::Event::PointerMoved(p0),
+                egui::Event::PointerButton {
+                    pos: p0,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            0.1,
+        );
+        run_charts_frame(&ctx, &mut view, vec![egui::Event::PointerMoved(p1)], 0.2);
+        run_charts_frame(
+            &ctx,
+            &mut view,
+            vec![egui::Event::PointerButton {
+                pos: p1,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            0.3,
+        );
+        assert!(!chart_mem(&ctx, 104, ChartKind::Cpu).auto_bounds.y);
+        view.selection = Some((20.0, 50.0));
+        assert!(view.charts_are_modified(&ctx, &DEFAULT_SHOWN));
+
+        // Double-click Network (not CPU!): every chart's X *and* Y must reset
+        // and any active timeline selection must be cleared.
+        let net_mid = chart_mem(&ctx, 104, ChartKind::Network)
+            .transform()
+            .frame()
+            .center();
+        for t in [0.5, 0.55] {
+            run_charts_frame(
+                &ctx,
+                &mut view,
+                vec![
+                    egui::Event::PointerMoved(net_mid),
+                    egui::Event::PointerButton {
+                        pos: net_mid,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                t,
+            );
+            run_charts_frame(
+                &ctx,
+                &mut view,
+                vec![egui::Event::PointerButton {
+                    pos: net_mid,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                t + 0.02,
+            );
+        }
+        assert_eq!(view.selection, None);
+        assert!(!view.charts_are_modified(&ctx, &DEFAULT_SHOWN));
+        for kind in [
+            ChartKind::Cpu,
+            ChartKind::Memory,
+            ChartKind::Disk,
+            ChartKind::Network,
+        ] {
+            let mem = chart_mem(&ctx, 104, kind);
+            assert_eq!(
+                mem.auto_bounds,
+                egui::Vec2b::TRUE,
+                "{kind:?} should have auto_bounds restored on both X and Y"
+            );
+            let x = (mem.bounds().min()[0], mem.bounds().max()[0]);
+            assert!(!live::bounds_moved(initial, x));
+        }
+    }
+
+    #[test]
+    fn box_zoom_on_middle_chart_syncs_upper_and_lower_charts_and_reset_flag_restores() {
+        let ctx = egui::Context::default();
+        let mut view = test_detail_view(105, 100, false);
+        run_charts_frame(&ctx, &mut view, Vec::new(), 0.0);
+        let initial = chart_x_bounds(&ctx, 105, ChartKind::Cpu);
+
+        // Right-drag box zoom on Disk (chart #3 of 4). Send a tiny move near
+        // `p0` so `drag_started()` records `last_click_pos_for_zoom` at `p0`.
+        let disk_transform = chart_mem(&ctx, 105, ChartKind::Disk).transform();
+        let frame = *disk_transform.frame();
+        let p0 = egui::pos2(
+            disk_transform.position_from_point_x(20.0),
+            frame.top() + 10.0,
+        );
+        let p_start = egui::pos2(p0.x + 8.0, p0.y + 8.0);
+        let p1 = egui::pos2(
+            disk_transform.position_from_point_x(45.0),
+            frame.bottom() - 10.0,
+        );
+        run_charts_frame(
+            &ctx,
+            &mut view,
+            vec![
+                egui::Event::PointerMoved(p0),
+                egui::Event::PointerButton {
+                    pos: p0,
+                    button: egui::PointerButton::Secondary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            0.1,
+        );
+        run_charts_frame(
+            &ctx,
+            &mut view,
+            vec![egui::Event::PointerMoved(p_start)],
+            0.15,
+        );
+        run_charts_frame(&ctx, &mut view, vec![egui::Event::PointerMoved(p1)], 0.2);
+        run_charts_frame(
+            &ctx,
+            &mut view,
+            vec![egui::Event::PointerButton {
+                pos: p1,
+                button: egui::PointerButton::Secondary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            0.3,
+        );
+
+        let disk_x = chart_x_bounds(&ctx, 105, ChartKind::Disk);
+        assert!(
+            (disk_x.0 - 20.0).abs() < 2.0 && (disk_x.1 - 45.0).abs() < 2.0,
+            "box zoom should zoom Disk to ~[20, 45], got {disk_x:?}"
+        );
+        for kind in [ChartKind::Cpu, ChartKind::Memory, ChartKind::Network] {
+            let x = chart_x_bounds(&ctx, 105, kind);
+            assert!(
+                !live::bounds_moved(disk_x, x),
+                "{kind:?} x bounds {x:?} did not sync with Disk box zoom {disk_x:?}"
+            );
+        }
+
+        // Trigger the exact reset path used by the "Reset zoom" button and
+        // confirm it clears the timeline selection as well.
+        view.selection = Some((20.0, 45.0));
+        view.reset_all_charts(&ctx, "reset chart zoom");
+        run_charts_frame(&ctx, &mut view, Vec::new(), 0.4);
+        assert_eq!(view.selection, None);
+        assert!(!view.charts_are_modified(&ctx, &DEFAULT_SHOWN));
+        for kind in [
+            ChartKind::Cpu,
+            ChartKind::Memory,
+            ChartKind::Disk,
+            ChartKind::Network,
+        ] {
+            let mem = chart_mem(&ctx, 105, kind);
+            assert_eq!(mem.auto_bounds, egui::Vec2b::TRUE);
+            let x = (mem.bounds().min()[0], mem.bounds().max()[0]);
+            assert!(!live::bounds_moved(initial, x));
+        }
     }
 }
