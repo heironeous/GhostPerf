@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::time::Instant;
 
 use storage::{MetricSample, ProcessSample};
@@ -77,16 +78,13 @@ impl Sampler {
                 name: proc_.name().to_string_lossy().into_owned(),
                 cpu_pct: proc_.cpu_usage(),
                 mem_mb: proc_.memory() as f32 / (1024.0 * 1024.0),
+                disk_read_bps: disk_usage.read_bytes as f64 / elapsed_secs,
+                disk_write_bps: disk_usage.written_bytes as f64 / elapsed_secs,
                 handle_count: None,
                 thread_count: None,
             });
         }
-        process_samples.sort_by(|a, b| {
-            b.cpu_pct
-                .partial_cmp(&a.cpu_pct)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        process_samples.truncate(self.top_n);
+        let mut process_samples = select_top_processes(process_samples, self.top_n);
 
         let (mut net_rx, mut net_tx) = (0u64, 0u64);
         for (_iface, data) in self.networks.iter() {
@@ -125,5 +123,92 @@ impl Sampler {
             cpu_perf: sys_counters.cpu_perf,
             top_processes: process_samples,
         }
+    }
+}
+
+/// Keeps the union of the top `top_n` processes by CPU, top `top_n` by memory,
+/// and top `top_n` by active disk I/O (`read + write > 0`), deduplicated by
+/// PID and sorted by CPU descending. Without memory and disk criteria, a
+/// low-CPU memory/handle leaker or a process saturating the disk queue would
+/// never appear in `top_processes`.
+fn select_top_processes(all: Vec<ProcessSample>, top_n: usize) -> Vec<ProcessSample> {
+    if top_n == 0 || all.is_empty() {
+        return Vec::new();
+    }
+
+    let mut chosen: HashSet<usize> = HashSet::new();
+
+    let mut by_cpu: Vec<usize> = (0..all.len()).collect();
+    by_cpu.sort_by(|&a, &b| all[b].cpu_pct.total_cmp(&all[a].cpu_pct));
+    chosen.extend(by_cpu.into_iter().take(top_n));
+
+    let mut by_mem: Vec<usize> = (0..all.len()).collect();
+    by_mem.sort_by(|&a, &b| all[b].mem_mb.total_cmp(&all[a].mem_mb));
+    chosen.extend(by_mem.into_iter().take(top_n));
+
+    let mut by_disk: Vec<usize> = (0..all.len())
+        .filter(|&i| all[i].disk_read_bps + all[i].disk_write_bps > 0.0)
+        .collect();
+    by_disk.sort_by(|&a, &b| {
+        let da = all[a].disk_read_bps + all[a].disk_write_bps;
+        let db = all[b].disk_read_bps + all[b].disk_write_bps;
+        db.total_cmp(&da)
+    });
+    chosen.extend(by_disk.into_iter().take(top_n));
+
+    let mut seen_pids: HashSet<u32> = HashSet::with_capacity(chosen.len());
+    let mut selected: Vec<ProcessSample> = all
+        .into_iter()
+        .enumerate()
+        .filter(|(i, p)| chosen.contains(i) && seen_pids.insert(p.pid))
+        .map(|(_, p)| p)
+        .collect();
+
+    selected.sort_by(|a, b| b.cpu_pct.total_cmp(&a.cpu_pct));
+    selected
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn proc_sample(pid: u32, cpu: f32, mem: f32, disk_r: f64, disk_w: f64) -> ProcessSample {
+        ProcessSample {
+            pid,
+            name: format!("p{pid}.exe"),
+            cpu_pct: cpu,
+            mem_mb: mem,
+            disk_read_bps: disk_r,
+            disk_write_bps: disk_w,
+            handle_count: None,
+            thread_count: None,
+        }
+    }
+
+    #[test]
+    fn select_top_processes_keeps_cpu_memory_and_disk_hogs_without_duplicates() {
+        let all = vec![
+            proc_sample(1, 80.0, 50.0, 0.0, 0.0),         // CPU hog
+            proc_sample(2, 0.1, 8000.0, 0.0, 0.0),        // Memory leaker (low CPU)
+            proc_sample(3, 0.2, 40.0, 50_000_000.0, 0.0), // Disk reader (low CPU)
+            proc_sample(4, 0.3, 30.0, 0.0, 0.0),          // Idle background process
+            proc_sample(5, 60.0, 4000.0, 0.0, 10_000.0),  // High in multiple categories
+        ];
+        let picked = select_top_processes(all, 1);
+        let pids: Vec<u32> = picked.iter().map(|p| p.pid).collect();
+        // Top 1 CPU = pid 1, top 1 mem = pid 2, top 1 disk = pid 3 (sorted by CPU desc).
+        assert_eq!(pids, [1, 3, 2]);
+    }
+
+    #[test]
+    fn select_top_processes_ignores_zero_disk_processes_for_disk_quota() {
+        let all = vec![
+            proc_sample(1, 50.0, 500.0, 0.0, 0.0),
+            proc_sample(2, 1.0, 10.0, 0.0, 0.0),
+        ];
+        // Both CPU top-1 and mem top-1 are pid 1; pid 2 has 0 disk I/O so it isn't pulled in.
+        let picked = select_top_processes(all, 1);
+        assert_eq!(picked.len(), 1);
+        assert_eq!(picked[0].pid, 1);
     }
 }

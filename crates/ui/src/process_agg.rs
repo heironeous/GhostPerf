@@ -120,6 +120,8 @@ mod tests {
             name: name.to_string(),
             cpu_pct,
             mem_mb,
+            disk_read_bps: 0.0,
+            disk_write_bps: 0.0,
             handle_count: None,
             thread_count: None,
         }

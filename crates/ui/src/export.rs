@@ -137,6 +137,8 @@ mod tests {
                 name: "a.exe".into(),
                 cpu_pct: 9.0,
                 mem_mb: 1.0,
+                disk_read_bps: 0.0,
+                disk_write_bps: 0.0,
                 handle_count: None,
                 thread_count: None,
             }],

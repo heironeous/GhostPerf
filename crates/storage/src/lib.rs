@@ -153,12 +153,23 @@ impl CpuPerf {
     }
 }
 
+fn is_zero_f64(v: &f64) -> bool {
+    *v == 0.0
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProcessSample {
     pub pid: u32,
     pub name: String,
     pub cpu_pct: f32,
     pub mem_mb: f32,
+    /// Per-process disk read bytes/sec over this sample interval. Defaults to
+    /// `0.0` for samples recorded before per-process disk I/O was tracked.
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub disk_read_bps: f64,
+    /// Per-process disk write bytes/sec over this sample interval.
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub disk_write_bps: f64,
     /// Windows HANDLE count (leak detection). `None` where unavailable (e.g.
     /// not sampled this tick, or unsupported on the platform). On the Linux
     /// dev build this is approximated with the open-fd count, which is not
@@ -906,6 +917,8 @@ mod tests {
                 name: "example.exe".into(),
                 cpu_pct: 9.0,
                 mem_mb: 128.0,
+                disk_read_bps: 4096.0,
+                disk_write_bps: 1024.0,
                 handle_count: Some(200),
                 thread_count: Some(12),
             }],
@@ -920,6 +933,8 @@ mod tests {
         let metrics = store.metrics_for_session(id).unwrap();
         assert_eq!(metrics.len(), 1);
         assert_eq!(metrics[0].top_processes[0].name, "example.exe");
+        assert_eq!(metrics[0].top_processes[0].disk_read_bps, 4096.0);
+        assert_eq!(metrics[0].top_processes[0].disk_write_bps, 1024.0);
         assert_eq!(metrics[0].top_processes[0].handle_count, Some(200));
         assert_eq!(metrics[0].context_switches_per_sec, 2500.0);
         assert_eq!(metrics[0].gpu_pct, Some(33.0));
