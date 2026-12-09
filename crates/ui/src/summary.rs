@@ -16,6 +16,8 @@ pub struct Summary {
     pub peak_disk: Option<f64>,
     /// Received plus sent, bytes per second.
     pub peak_net: Option<f64>,
+    /// Peak GPU utilization, 0–100%, when GPU counters were recorded.
+    pub peak_gpu: Option<f64>,
     /// Hottest real sensor, °C. Sensors that read one fixed value for the
     /// whole session are left out (see `TempSeries::constant_sensors`): a
     /// board's placeholder 28 °C isn't a peak worth showing.
@@ -46,6 +48,7 @@ impl Summary {
                 .zip(&data.disk_write)
                 .map(|(r, w)| r.y + w.y)),
             peak_net: max(&mut data.net_rx.iter().zip(&data.net_tx).map(|(r, t)| r.y + t.y)),
+            peak_gpu: max(&mut data.gpu.iter().map(|p| p.y)),
             peak_temp: max(&mut data
                 .temps
                 .lines
@@ -120,19 +123,18 @@ mod tests {
 
     #[test]
     fn averages_and_peaks() {
-        let data = ChartData::new(
-            0,
-            &[
-                sample(1000, 10.0, 100.0, 50.0, Some(60.0)),
-                sample(2000, 30.0, 0.0, 400.0, Some(71.5)),
-            ],
-        );
+        let mut s1 = sample(1000, 10.0, 100.0, 50.0, Some(60.0));
+        s1.gpu_pct = Some(15.0);
+        let mut s2 = sample(2000, 30.0, 0.0, 400.0, Some(71.5));
+        s2.gpu_pct = Some(78.0);
+        let data = ChartData::new(0, &[s1, s2]);
         let s = Summary::of(&data);
         assert_eq!(s.avg_cpu, Some(20.0));
         assert_eq!(s.peak_cpu, Some(30.0));
         assert_eq!(s.peak_mem, Some(25.0));
         assert_eq!(s.peak_disk, Some(400.0), "read and write of one sample");
         assert_eq!(s.peak_net, Some(0.0));
+        assert_eq!(s.peak_gpu, Some(78.0));
         assert_eq!(s.peak_temp, Some(71.5));
     }
 

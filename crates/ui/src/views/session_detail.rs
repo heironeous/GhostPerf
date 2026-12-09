@@ -11,7 +11,7 @@ use crate::data::Db;
 use crate::export;
 use crate::format::{
     format_celsius, format_datetime, format_duration, format_mb, format_mhz, format_pct,
-    format_queue, format_rate,
+    format_per_sec, format_queue, format_rate,
 };
 use crate::live;
 use crate::process_agg::{aggregate_processes, ProcessAgg};
@@ -112,26 +112,35 @@ enum ChartKind {
     Memory,
     Disk,
     Network,
+    Gpu,
     CpuSpeed,
     DiskQueue,
     Temperature,
+    ContextSwitches,
+    PageFaults,
 }
 
-const CHARTS: [ChartKind; 7] = [
+const CHARTS: [ChartKind; 10] = [
     ChartKind::Cpu,
     ChartKind::Memory,
     ChartKind::Disk,
     ChartKind::Network,
+    ChartKind::Gpu,
     ChartKind::CpuSpeed,
     ChartKind::DiskQueue,
     ChartKind::Temperature,
+    ChartKind::ContextSwitches,
+    ChartKind::PageFaults,
 ];
 
 /// Which charts are on, indexed like `CHARTS`. The four that say what the
 /// machine was doing; the others are for digging into a specific question
-/// (throttling, I/O backing up, heat) and are a click away.
-type ShownCharts = [bool; 7];
-const DEFAULT_SHOWN: ShownCharts = [true, true, true, true, false, false, false];
+/// (GPU, throttling, I/O backing up, heat, scheduler/memory churn) and are a
+/// click away.
+type ShownCharts = [bool; 10];
+const DEFAULT_SHOWN: ShownCharts = [
+    true, true, true, true, false, false, false, false, false, false,
+];
 
 impl ChartKind {
     fn index(self) -> usize {
@@ -144,9 +153,12 @@ impl ChartKind {
             ChartKind::Memory => "Memory",
             ChartKind::Disk => "Disk",
             ChartKind::Network => "Network",
+            ChartKind::Gpu => "GPU",
             ChartKind::CpuSpeed => "CPU speed",
             ChartKind::DiskQueue => "Disk queue",
             ChartKind::Temperature => "Temperature",
+            ChartKind::ContextSwitches => "Context switches",
+            ChartKind::PageFaults => "Page faults",
         }
     }
 
@@ -156,9 +168,18 @@ impl ChartKind {
             ChartKind::Memory => "Memory in use, as a percentage of total (megabytes on hover)",
             ChartKind::Disk => "Bytes read and written per second, all processes",
             ChartKind::Network => "Bytes received and sent per second, all adapters",
+            ChartKind::Gpu => "Peak GPU engine utilization across adapters (as in Task Manager)",
             ChartKind::CpuSpeed => CPU_PERF_HINT,
             ChartKind::DiskQueue => DISK_QUEUE_HINT,
             ChartKind::Temperature => TEMP_HINT,
+            ChartKind::ContextSwitches => {
+                "System-wide thread context switches per second; sudden jumps often accompany \
+                 lock contention or interrupt/DPC storms"
+            }
+            ChartKind::PageFaults => {
+                "System-wide memory page faults per second (soft + hard); sustained spikes \
+                 indicate heavy allocation churn or paging pressure"
+            }
         }
     }
 
@@ -168,6 +189,10 @@ impl ChartKind {
     /// like a recording fault.
     fn unavailable(self, data: &ChartData) -> Option<&'static str> {
         match self {
+            ChartKind::Gpu if data.gpu.is_empty() => Some(
+                "Not recorded: the Windows GPU Engine counter couldn't be read, or this session \
+                 predates it.",
+            ),
             ChartKind::CpuSpeed if data.perf.is_empty() => Some(
                 "Not recorded: Windows' processor performance counters couldn't be read, or \
                  this session predates them.",
@@ -180,6 +205,12 @@ impl ChartKind {
                 "Not recorded: no temperature sensor was readable, or this session predates \
                  temperatures.",
             ),
+            ChartKind::ContextSwitches if data.ctx_switches.iter().all(|p| p.y == 0.0) => {
+                Some("Not recorded: no context-switch readings in this session.")
+            }
+            ChartKind::PageFaults if data.page_faults.iter().all(|p| p.y == 0.0) => {
+                Some("Not recorded: no page-fault readings in this session.")
+            }
             _ => None,
         }
     }
@@ -1121,6 +1152,14 @@ impl DetailView {
                 "Received and sent together",
             ),
         ];
+        if let Some(g) = s.peak_gpu {
+            stats.push(stat(
+                "Peak GPU",
+                format_pct(g),
+                level_color(g, 70.0, 90.0),
+                "Busiest GPU engine across adapters",
+            ));
+        }
         if let Some(t) = s.peak_temp {
             stats.push(stat(
                 "Peak temperature",
@@ -1397,6 +1436,19 @@ impl DetailView {
                         add_events(plot_ui);
                     }));
                 }
+                ChartKind::Gpu => {
+                    chart_header(ui, kind, &[], |_| {});
+                    watch(
+                        chart(kind, format_pct)
+                            .include_y(100.0)
+                            .y_grid_spacer(percent_grid)
+                            .y_axis_formatter(percent_axis_label)
+                            .show(ui, |plot_ui| {
+                                plot_ui.line(main_line("GPU", visible(&data.gpu, from_x), true));
+                                add_events(plot_ui);
+                            }),
+                    );
+                }
                 ChartKind::CpuSpeed => {
                     chart_header(
                         ui,
@@ -1463,6 +1515,28 @@ impl DetailView {
                              fixed value from the firmware, not a real sensor."
                         )));
                     }
+                }
+                ChartKind::ContextSwitches => {
+                    chart_header(ui, kind, &[], |_| {});
+                    watch(chart(kind, format_per_sec).show(ui, |plot_ui| {
+                        plot_ui.line(main_line(
+                            "Context switches",
+                            visible(&data.ctx_switches, from_x),
+                            true,
+                        ));
+                        add_events(plot_ui);
+                    }));
+                }
+                ChartKind::PageFaults => {
+                    chart_header(ui, kind, &[], |_| {});
+                    watch(chart(kind, format_per_sec).show(ui, |plot_ui| {
+                        plot_ui.line(main_line(
+                            "Page faults",
+                            visible(&data.page_faults, from_x),
+                            true,
+                        ));
+                        add_events(plot_ui);
+                    }));
                 }
             }
         }
@@ -1982,7 +2056,10 @@ mod tests {
             .collect();
         assert_eq!(shown, ["CPU", "Memory", "Disk", "Network"]);
         let empty = ChartData::new(0, &[]);
+        assert!(ChartKind::Gpu.unavailable(&empty).is_some());
         assert!(ChartKind::Temperature.unavailable(&empty).is_some());
+        assert!(ChartKind::ContextSwitches.unavailable(&empty).is_some());
+        assert!(ChartKind::PageFaults.unavailable(&empty).is_some());
         assert!(ChartKind::Cpu.unavailable(&empty).is_none());
     }
 

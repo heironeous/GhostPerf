@@ -30,6 +30,9 @@ pub struct ChartData {
     pub disk_queue: Vec<PlotPoint>,
     pub net_rx: Vec<PlotPoint>,
     pub net_tx: Vec<PlotPoint>,
+    pub gpu: Vec<PlotPoint>,
+    pub ctx_switches: Vec<PlotPoint>,
+    pub page_faults: Vec<PlotPoint>,
     /// CPU performance and its clock, index-aligned like `mem`/`mem_mb`.
     pub perf: Vec<PlotPoint>,
     pub perf_freq_mhz: Vec<f32>,
@@ -50,6 +53,9 @@ impl ChartData {
             disk_queue: Vec::new(),
             net_rx: Vec::new(),
             net_tx: Vec::new(),
+            gpu: Vec::new(),
+            ctx_switches: Vec::new(),
+            page_faults: Vec::new(),
             perf: Vec::new(),
             perf_freq_mhz: Vec::new(),
             limit: Vec::new(),
@@ -90,6 +96,11 @@ impl ChartData {
             }
             self.net_rx.push(p(m.net_rx_bps));
             self.net_tx.push(p(m.net_tx_bps));
+            if let Some(g) = m.gpu_pct {
+                self.gpu.push(p(g as f64));
+            }
+            self.ctx_switches.push(p(m.context_switches_per_sec));
+            self.page_faults.push(p(m.page_faults_per_sec));
             if let Some(perf) = m.cpu_perf {
                 self.perf.push(p(perf.perf_pct as f64));
                 self.perf_freq_mhz.push(perf.freq_mhz);
@@ -148,6 +159,9 @@ mod tests {
         // Optional figures on some samples only, as on a real machine.
         samples[1].mem_used_mb = 100.0;
         samples[1].mem_available_mb = 300.0;
+        samples[2].gpu_pct = Some(42.5);
+        samples[2].context_switches_per_sec = 12_000.0;
+        samples[2].page_faults_per_sec = 340.0;
         samples[3].cpu_perf = Some(CpuPerf {
             freq_mhz: 3600.0,
             perf_pct: 100.0,
@@ -160,7 +174,13 @@ mod tests {
         pieces.append(&samples[5..]);
         assert_eq!(pieces.cpu, whole.cpu);
         assert_eq!(pieces.mem, whole.mem);
+        assert_eq!(pieces.gpu, whole.gpu);
+        assert_eq!(pieces.ctx_switches, whole.ctx_switches);
+        assert_eq!(pieces.page_faults, whole.page_faults);
         assert_eq!(pieces.perf_freq_mhz, whole.perf_freq_mhz);
+        assert_eq!(whole.gpu, [PlotPoint::new(3.0, 42.5)]);
+        assert_eq!(whole.ctx_switches[2].y, 12_000.0);
+        assert_eq!(whole.page_faults[2].y, 340.0);
         assert_eq!(whole.cpu.len(), 6);
         assert_eq!(whole.cpu[0], PlotPoint::new(1.0, 1000.0));
         // Index-aligned hover data for the filtered series.

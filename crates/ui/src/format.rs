@@ -78,6 +78,28 @@ fn format_si_bytes(bytes: f64) -> String {
     }
 }
 
+/// A per-second count rate (context switches/sec, page faults/sec) as a
+/// compact chart label: `0/s`, `500/s`, `15k/s`, `1.5M/s`. Kept short so it
+/// fits inside `session_detail::Y_AXIS_WIDTH`.
+pub fn format_per_sec(rate: f64) -> String {
+    if rate == 0.0 {
+        return "0/s".to_string();
+    }
+    let sign = if rate < 0.0 { "-" } else { "" };
+    let mut v = rate.abs();
+    let mut unit = 0;
+    const UNITS: [&str; 4] = ["", "k", "M", "G"];
+    while v >= 999.5 && unit < UNITS.len() - 1 {
+        v /= 1000.0;
+        unit += 1;
+    }
+    if v < 10.0 && unit > 0 && (v * 10.0).round() % 10.0 != 0.0 {
+        format!("{sign}{v:.1}{}/s", UNITS[unit])
+    } else {
+        format!("{sign}{v:.0}{}/s", UNITS[unit])
+    }
+}
+
 /// Memory in MB (as `sysinfo` reports it) as a chart label: `22800 MB`.
 /// Stays in MB rather than switching to GB because the memory chart's ticks
 /// are typically 100 MB apart, which GB labels would round together.
@@ -157,9 +179,18 @@ mod tests {
             format_queue(12_345.0),
             format_celsius(-40.0),
             format_celsius(105.0),
+            format_per_sec(0.0),
+            format_per_sec(950.0),
+            format_per_sec(250_000.0),
+            format_per_sec(1_500_000.0),
+            format_per_sec(-999_000_000.0),
         ] {
             assert!(label.chars().count() <= 10, "{label:?} is too long");
         }
+        assert_eq!(format_per_sec(0.0), "0/s");
+        assert_eq!(format_per_sec(500.0), "500/s");
+        assert_eq!(format_per_sec(15_000.0), "15k/s");
+        assert_eq!(format_per_sec(1_500_000.0), "1.5M/s");
     }
 
     #[test]
