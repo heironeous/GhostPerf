@@ -14,7 +14,7 @@ use crate::format::{
     format_per_sec, format_queue, format_rate,
 };
 use crate::live;
-use crate::process_agg::{aggregate_processes, ProcessAgg};
+use crate::process_agg::{aggregate_processes, sort_processes, ProcessAgg, ProcessSort};
 use crate::summary::{event_counts, event_label, Summary};
 use crate::theme;
 use crate::views::confirm_delete::{self, Choice};
@@ -47,6 +47,8 @@ const EVENT_ZOOM_HALF_SECS: f64 = 30.0;
 struct ProcessTable {
     sample_count: usize,
     selection: Option<(f64, f64)>,
+    sort: ProcessSort,
+    sort_desc: bool,
     computed_at: Instant,
     rows: Vec<ProcessAgg>,
 }
@@ -419,6 +421,25 @@ fn filter_events<'a>(
     out
 }
 
+/// Formats a signed memory delta in MB (`+124 MB`, `-12 MB`, `0 MB`).
+fn format_signed_mb(delta_mb: f32) -> String {
+    let rounded = delta_mb.round() as i64;
+    if rounded > 0 {
+        format!("+{rounded} MB")
+    } else {
+        format!("{rounded} MB")
+    }
+}
+
+/// Formats an optional signed integer delta (`+420`, `-3`, `0`, or `—`).
+fn format_signed_count(delta: Option<i64>) -> String {
+    match delta {
+        Some(v) if v > 0 => format!("+{v}"),
+        Some(v) => v.to_string(),
+        None => "—".to_string(),
+    }
+}
+
 /// Color per event `kind`, shared between the chart markers and the
 /// summary's key so a stall always looks like a stall across the view.
 fn event_color(kind: &str) -> Color32 {
@@ -674,6 +695,8 @@ pub struct DetailView {
     process_table: Option<ProcessTable>,
     /// Every process, or the first `PROCESS_ROWS_SHOWN`.
     show_all_processes: bool,
+    process_sort: ProcessSort,
+    process_sort_desc: bool,
     /// Active kind filter for the Events table (`None` = show all kinds).
     event_filter: Option<String>,
     /// Every matching event, or the first `EVENTS_ROWS_SHOWN`.
@@ -734,6 +757,8 @@ impl DetailView {
             chart_data,
             process_table: None,
             show_all_processes: false,
+            process_sort: ProcessSort::PeakCpu,
+            process_sort_desc: true,
             event_filter: None,
             show_all_events: false,
             selection: None,
@@ -1734,9 +1759,10 @@ impl DetailView {
     /// The per-process rows, re-aggregated only when something they depend
     /// on changed: straight away for a new selection (the user is looking
     /// for the result), at most every `PROCESS_TABLE_REFRESH` for new
-    /// samples (a live session gets one or more a second).
+    /// samples (a live session gets one or more a second). Changing the sort
+    /// re-sorts the cached rows in place without re-aggregating.
     fn process_rows(&mut self) -> &[ProcessAgg] {
-        let stale = match &self.process_table {
+        let needs_aggregate = match &self.process_table {
             None => true,
             Some(t) => {
                 t.selection != self.selection
@@ -1744,22 +1770,33 @@ impl DetailView {
                         && t.computed_at.elapsed() >= PROCESS_TABLE_REFRESH)
             }
         };
-        if stale {
+        if needs_aggregate {
             let mut rows = aggregate_processes(&self.metrics, self.selection_ts_range());
-            rows.sort_by(|a, b| b.peak_cpu_pct.total_cmp(&a.peak_cpu_pct));
+            sort_processes(&mut rows, self.process_sort, self.process_sort_desc);
             self.process_table = Some(ProcessTable {
                 sample_count: self.metrics.len(),
                 selection: self.selection,
+                sort: self.process_sort,
+                sort_desc: self.process_sort_desc,
                 computed_at: Instant::now(),
                 rows,
             });
+        } else if let Some(table) = self.process_table.as_mut() {
+            if table.sort != self.process_sort || table.sort_desc != self.process_sort_desc {
+                sort_processes(&mut table.rows, self.process_sort, self.process_sort_desc);
+                table.sort = self.process_sort;
+                table.sort_desc = self.process_sort_desc;
+            }
         }
         self.process_table.as_ref().map_or(&[], |t| &t.rows)
     }
 
     fn process_table(&mut self, ui: &mut egui::Ui) {
+        let session_id = self.session.id;
         let selection = self.selection;
         let mut show_all = self.show_all_processes;
+        let mut sort_key = self.process_sort;
+        let mut sort_desc = self.process_sort_desc;
         let procs = self.process_rows();
         let total = procs.len();
         let procs = if show_all {
@@ -1768,10 +1805,10 @@ impl DetailView {
             &procs[..total.min(PROCESS_ROWS_SHOWN)]
         };
 
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Processes").strong()).on_hover_text(
-                "The busiest processes the agent recorded, by peak CPU. CPU is a share of \
-                 the whole machine, so 100% is every core busy.",
+                "The busiest processes by CPU, memory, and disk I/O. Click any column header \
+                 to sort. Δ columns show start→end growth across the window to highlight leaks.",
             );
             ui.label(theme::caption(match selection {
                 Some((a, b)) => format!("{a:.1} s – {b:.1} s"),
@@ -1784,71 +1821,159 @@ impl DetailView {
         }
         ui.add_space(4.0);
         let num = egui::Layout::right_to_left(egui::Align::Center);
-        egui_extras::TableBuilder::new(ui)
-            .striped(true)
-            .vscroll(false)
-            .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-            .column(egui_extras::Column::remainder().at_least(180.0))
-            .column(egui_extras::Column::exact(90.0))
-            .column(egui_extras::Column::exact(90.0))
-            .column(egui_extras::Column::exact(110.0))
-            .column(egui_extras::Column::exact(80.0))
-            .column(egui_extras::Column::exact(80.0))
-            .column(egui_extras::Column::exact(80.0))
-            .header(22.0, |mut header| {
-                for (i, label) in [
-                    "Name",
-                    "Avg CPU",
-                    "Peak CPU",
-                    "Peak memory",
-                    "Handles",
-                    "Threads",
-                    "PID",
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    header.col(|ui| {
-                        let text = theme::caption(label);
-                        if i == 0 {
-                            ui.label(text);
-                        } else {
-                            ui.with_layout(num, |ui| ui.label(text));
+        let columns: [(&str, ProcessSort, bool); 11] = [
+            ("Name", ProcessSort::Name, false),
+            ("Avg CPU", ProcessSort::AvgCpu, true),
+            ("Peak CPU", ProcessSort::PeakCpu, true),
+            ("Peak mem", ProcessSort::PeakMem, true),
+            ("Δ Mem", ProcessSort::MemDelta, true),
+            ("Peak disk", ProcessSort::PeakDisk, true),
+            ("Handles", ProcessSort::Handles, true),
+            ("Δ Hdl", ProcessSort::HandleDelta, true),
+            ("Threads", ProcessSort::Threads, true),
+            ("Δ Thr", ProcessSort::ThreadDelta, true),
+            ("PID", ProcessSort::Pid, true),
+        ];
+
+        // Horizontal scroll keeps every column reachable on narrow windows
+        // instead of clipping the rightmost figures off the card edge.
+        egui::ScrollArea::horizontal()
+            .id_salt(("process_table_hscroll", session_id))
+            .show(ui, |ui| {
+                egui_extras::TableBuilder::new(ui)
+                    .id_salt(("process_table", session_id))
+                    .striped(true)
+                    .vscroll(false)
+                    .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+                    .column(egui_extras::Column::exact(180.0).clip(true))
+                    .column(egui_extras::Column::exact(76.0))
+                    .column(egui_extras::Column::exact(80.0))
+                    .column(egui_extras::Column::exact(88.0))
+                    .column(egui_extras::Column::exact(80.0))
+                    .column(egui_extras::Column::exact(86.0))
+                    .column(egui_extras::Column::exact(74.0))
+                    .column(egui_extras::Column::exact(68.0))
+                    .column(egui_extras::Column::exact(74.0))
+                    .column(egui_extras::Column::exact(64.0))
+                    .column(egui_extras::Column::exact(68.0))
+                    .header(22.0, |mut header| {
+                        for (label, key, right_align) in columns {
+                            let active = sort_key == key;
+                            let title = if active {
+                                format!("{label} {}", if sort_desc { "▼" } else { "▲" })
+                            } else {
+                                label.to_string()
+                            };
+                            let text = if active {
+                                RichText::new(title).small().color(theme::TEXT).strong()
+                            } else {
+                                theme::caption(title)
+                            };
+                            header.col(|ui| {
+                                let draw = |ui: &mut egui::Ui| {
+                                    if ui
+                                        .add(egui::Button::new(text).frame(false))
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        if sort_key == key {
+                                            sort_desc = !sort_desc;
+                                        } else {
+                                            sort_key = key;
+                                            sort_desc = key.default_descending();
+                                        }
+                                    }
+                                };
+                                if right_align {
+                                    ui.with_layout(num, draw);
+                                } else {
+                                    draw(ui);
+                                }
+                            });
+                        }
+                    })
+                    .body(|mut body| {
+                        for p in procs {
+                            body.row(24.0, |mut tr| {
+                                let cell = |tr: &mut egui_extras::TableRow, text: String| {
+                                    tr.col(|ui| {
+                                        ui.with_layout(num, |ui| ui.label(text));
+                                    });
+                                };
+                                let colored_cell =
+                                    |tr: &mut egui_extras::TableRow,
+                                     text: String,
+                                     color: Color32| {
+                                        tr.col(|ui| {
+                                            ui.with_layout(num, |ui| {
+                                                ui.label(RichText::new(text).color(color));
+                                            });
+                                        });
+                                    };
+                                tr.col(|ui| {
+                                    ui.add(egui::Label::new(&p.name).truncate())
+                                        .on_hover_text(&p.name);
+                                });
+                                cell(&mut tr, format!("{:.1}%", p.avg_cpu_pct));
+                                cell(&mut tr, format!("{:.1}%", p.peak_cpu_pct));
+                                cell(&mut tr, format!("{:.0} MB", p.peak_mem_mb));
+                                let mem_delta_color =
+                                    level_color(p.mem_delta_mb as f64, 100.0, 500.0);
+                                colored_cell(
+                                    &mut tr,
+                                    format_signed_mb(p.mem_delta_mb),
+                                    if p.mem_delta_mb.round() == 0.0 {
+                                        theme::MUTED
+                                    } else {
+                                        mem_delta_color
+                                    },
+                                );
+                                cell(
+                                    &mut tr,
+                                    if p.peak_disk_bps > 0.0 {
+                                        format_rate(p.peak_disk_bps)
+                                    } else {
+                                        "—".into()
+                                    },
+                                );
+                                cell(
+                                    &mut tr,
+                                    p.peak_handle_count
+                                        .map_or_else(|| "—".into(), |v| v.to_string()),
+                                );
+                                let hdl_color = match p.handle_delta {
+                                    Some(d) if d > 0 => level_color(d as f64, 200.0, 1000.0),
+                                    Some(d) if d < 0 => theme::TEXT,
+                                    _ => theme::MUTED,
+                                };
+                                colored_cell(
+                                    &mut tr,
+                                    format_signed_count(p.handle_delta),
+                                    hdl_color,
+                                );
+                                cell(
+                                    &mut tr,
+                                    p.peak_thread_count
+                                        .map_or_else(|| "—".into(), |v| v.to_string()),
+                                );
+                                let thr_color = match p.thread_delta {
+                                    Some(d) if d > 0 => level_color(d as f64, 10.0, 50.0),
+                                    Some(d) if d < 0 => theme::TEXT,
+                                    _ => theme::MUTED,
+                                };
+                                colored_cell(
+                                    &mut tr,
+                                    format_signed_count(p.thread_delta),
+                                    thr_color,
+                                );
+                                tr.col(|ui| {
+                                    ui.with_layout(num, |ui| {
+                                        ui.label(theme::caption(p.pid.to_string()));
+                                    });
+                                });
+                            });
                         }
                     });
-                }
-            })
-            .body(|mut body| {
-                for p in procs {
-                    body.row(24.0, |mut tr| {
-                        let cell = |tr: &mut egui_extras::TableRow, text: String| {
-                            tr.col(|ui| {
-                                ui.with_layout(num, |ui| ui.label(text));
-                            });
-                        };
-                        tr.col(|ui| {
-                            ui.add(egui::Label::new(&p.name).truncate());
-                        });
-                        cell(&mut tr, format!("{:.1}%", p.avg_cpu_pct));
-                        cell(&mut tr, format!("{:.1}%", p.peak_cpu_pct));
-                        cell(&mut tr, format!("{:.0} MB", p.peak_mem_mb));
-                        cell(
-                            &mut tr,
-                            p.peak_handle_count
-                                .map_or_else(|| "—".into(), |v| v.to_string()),
-                        );
-                        cell(
-                            &mut tr,
-                            p.peak_thread_count
-                                .map_or_else(|| "—".into(), |v| v.to_string()),
-                        );
-                        tr.col(|ui| {
-                            ui.with_layout(num, |ui| {
-                                ui.label(theme::caption(p.pid.to_string()));
-                            });
-                        });
-                    });
-                }
             });
         if total > PROCESS_ROWS_SHOWN {
             ui.add_space(4.0);
@@ -1862,6 +1987,8 @@ impl DetailView {
             }
         }
         self.show_all_processes = show_all;
+        self.process_sort = sort_key;
+        self.process_sort_desc = sort_desc;
     }
 
     fn do_export(&self, json: bool) -> Result<std::path::PathBuf, String> {
@@ -2110,5 +2237,16 @@ mod tests {
             .map(|e| e.ts)
             .collect();
         assert_eq!(stalls, [200, 300]);
+    }
+
+    #[test]
+    fn signed_delta_formatters_show_sign_and_missing_dash() {
+        assert_eq!(format_signed_mb(124.4), "+124 MB");
+        assert_eq!(format_signed_mb(-12.2), "-12 MB");
+        assert_eq!(format_signed_mb(0.1), "0 MB");
+        assert_eq!(format_signed_count(Some(420)), "+420");
+        assert_eq!(format_signed_count(Some(-3)), "-3");
+        assert_eq!(format_signed_count(Some(0)), "0");
+        assert_eq!(format_signed_count(None), "—");
     }
 }
