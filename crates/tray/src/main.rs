@@ -3,7 +3,6 @@
 // it) with no clean shutdown. Output goes to `tray.log` instead.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-mod autostart;
 mod icons;
 mod ipc_client;
 mod open_ui;
@@ -12,9 +11,12 @@ mod paths;
 mod supervisor;
 mod welcome;
 
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use agent_config::{autostart, AgentConfig, AgentStatus};
 use anyhow::Context;
+use global_hotkey::hotkey::HotKey;
+use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use sysinfo::System;
 use tao::event::Event;
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
@@ -40,6 +42,8 @@ enum TickEvent {
     Menu(MenuEvent),
     /// The icon was double-clicked with the left button: same as "Open UI".
     OpenUi,
+    /// A global hotkey was pressed (Flight Recorder save or manual bookmark).
+    HotKey(u32),
 }
 
 /// A left double-click on the icon, which opens the UI. Windows only:
@@ -52,6 +56,44 @@ fn is_open_ui_click(event: &TrayIconEvent) -> bool {
             ..
         }
     )
+}
+
+fn now_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Formats a compact tray tooltip reflecting live agent status, e.g.
+/// `"GhostPerf — Recording #12 (14m)"` or `"GhostPerf — Idle"`.
+fn format_tooltip(status: Option<AgentStatus>, now_ms: i64) -> String {
+    match status {
+        None => "GhostPerf — Starting…".to_string(),
+        Some(AgentStatus {
+            recording: false, ..
+        }) => "GhostPerf — Idle".to_string(),
+        Some(AgentStatus {
+            recording: true,
+            session_id,
+            started_at,
+        }) => {
+            let id_part = session_id.map(|id| format!(" #{id}")).unwrap_or_default();
+            let dur_part = started_at
+                .map(|start| {
+                    let secs = now_ms.saturating_sub(start).max(0) / 1000;
+                    if secs < 60 {
+                        format!(" ({secs}s)")
+                    } else if secs < 3600 {
+                        format!(" ({}m)", secs / 60)
+                    } else {
+                        format!(" ({}h {:02}m)", secs / 3600, (secs % 3600) / 60)
+                    }
+                })
+                .unwrap_or_default();
+            format!("GhostPerf — Recording{id_part}{dur_part}")
+        }
+    }
 }
 
 /// Menu-click commands are fire-and-forget (the next poll reflects the
@@ -158,8 +200,44 @@ fn run() -> anyhow::Result<()> {
         }
     });
 
+    // Global hotkeys for Flight Recorder retroactive save (`save_buffer`) and
+    // manual stutter bookmark (`mark`), registered on the tray's main thread.
+    let agent_cfg =
+        AgentConfig::load_or_default(AgentConfig::default_config_path()).unwrap_or_default();
+    let hotkey_manager = GlobalHotKeyManager::new()
+        .inspect_err(|e| log::warn!("couldn't create tray global hotkey manager: {e}"))
+        .ok();
+    let register_hk = |spec: &str, label: &str| -> Option<u32> {
+        let mgr = hotkey_manager.as_ref()?;
+        let trimmed = spec.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let hk: HotKey = trimmed
+            .parse()
+            .inspect_err(|e| log::warn!("invalid {label} hotkey '{trimmed}': {e}"))
+            .ok()?;
+        mgr.register(hk)
+            .inspect_err(|e| log::warn!("couldn't register {label} hotkey '{trimmed}': {e}"))
+            .ok()?;
+        log::info!("registered {label} global hotkey '{trimmed}'");
+        Some(hk.id())
+    };
+    let save_buffer_hk_id = register_hk(&agent_cfg.save_buffer_hotkey, "save_buffer");
+    let bookmark_hk_id = register_hk(&agent_cfg.bookmark_hotkey, "bookmark");
+    if save_buffer_hk_id.is_some() || bookmark_hk_id.is_some() {
+        let hk_proxy = event_loop.create_proxy();
+        GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
+            if event.state == HotKeyState::Pressed {
+                let _ = hk_proxy.send_event(TickEvent::HotKey(event.id));
+            }
+        }));
+    }
+
     let start_item = MenuItem::new("Start recording", true, None);
     let stop_item = MenuItem::new("Stop recording", false, None);
+    let bookmark_item = MenuItem::new("Add Bookmark", false, None);
+    let save_buffer_item = MenuItem::new("Save Flight Recorder Buffer", true, None);
     let open_ui_item = MenuItem::new("Open UI", true, None);
     // Checkmarks rather than a "Show"/"Hide" label that changes: ticked
     // while the overlay is running, and while it's in edit mode (draggable
@@ -180,6 +258,8 @@ fn run() -> anyhow::Result<()> {
     let menu = Menu::new();
     menu.append(&start_item)?;
     menu.append(&stop_item)?;
+    menu.append(&bookmark_item)?;
+    menu.append(&save_buffer_item)?;
     menu.append(&PredefinedMenuItem::separator())?;
     menu.append(&open_ui_item)?;
     menu.append(&overlay_item)?;
@@ -198,12 +278,13 @@ fn run() -> anyhow::Result<()> {
         // opens it, and the menu, being modal, takes the second click, so
         // the double-click never reaches the icon.
         .with_menu_on_left_click(false)
-        .with_tooltip("GhostPerf")
+        .with_tooltip("GhostPerf — Idle")
         .with_icon(icons::idle_icon())
         .build()?;
     welcome::show_on_first_run(&tray);
 
     let mut recording = false;
+    let mut last_tooltip = String::from("GhostPerf — Idle");
     // Set once Quit starts stopping the agent. Poll ticks queued while Quit
     // blocks on the agent's exit are still delivered afterwards, and without
     // this the supervisor would see the agent gone and relaunch it.
@@ -211,6 +292,7 @@ fn run() -> anyhow::Result<()> {
 
     event_loop.run(move |event, _target, control_flow| {
         let _keep_lock = &instance_lock;
+        let _keep_hk = &hotkey_manager;
         *control_flow = ControlFlow::Wait;
         if quitting {
             return;
@@ -218,6 +300,14 @@ fn run() -> anyhow::Result<()> {
 
         let menu_event = match event {
             Event::UserEvent(TickEvent::Menu(event)) => Some(event),
+            Event::UserEvent(TickEvent::HotKey(id)) => {
+                if save_buffer_hk_id == Some(id) {
+                    send_to_agent(agent_port(), "save_buffer");
+                } else if bookmark_hk_id == Some(id) {
+                    send_to_agent(agent_port(), "mark Hotkey bookmark");
+                }
+                None
+            }
             Event::UserEvent(TickEvent::OpenUi) => {
                 if let Err(e) = open_ui::open_ui(&mut sys, recording) {
                     log::error!("failed to open UI: {e:#}");
@@ -225,7 +315,7 @@ fn run() -> anyhow::Result<()> {
                 None
             }
             Event::UserEvent(TickEvent::Poll) => {
-                let status = agent_port().and_then(ipc_client::is_recording);
+                let status = agent_port().and_then(AgentStatus::query);
                 // A `status` reply proves the agent is alive, so the process
                 // scan (enumerating every process on the system, the bulk of
                 // the tray's idle CPU when it ran every second) only runs when
@@ -248,11 +338,18 @@ fn run() -> anyhow::Result<()> {
                     sync_autostart_check(&autostart_item);
                 }
 
-                if let Some(now_recording) = status {
-                    if now_recording != recording {
-                        recording = now_recording;
+                let tooltip = format_tooltip(status, now_millis());
+                if tooltip != last_tooltip {
+                    let _ = tray.set_tooltip(Some(&tooltip));
+                    last_tooltip = tooltip;
+                }
+
+                if let Some(st) = status {
+                    if st.recording != recording {
+                        recording = st.recording;
                         start_item.set_enabled(!recording);
                         stop_item.set_enabled(recording);
+                        bookmark_item.set_enabled(recording);
                         let icon = if recording {
                             icons::recording_icon()
                         } else {
@@ -300,6 +397,10 @@ fn run() -> anyhow::Result<()> {
             send_to_agent(agent_port(), "start");
         } else if menu_event.id() == stop_item.id() {
             send_to_agent(agent_port(), "stop");
+        } else if menu_event.id() == bookmark_item.id() {
+            send_to_agent(agent_port(), "mark Tray bookmark");
+        } else if menu_event.id() == save_buffer_item.id() {
+            send_to_agent(agent_port(), "save_buffer");
         } else if menu_event.id() == open_ui_item.id() {
             if let Err(e) = open_ui::open_ui(&mut sys, recording) {
                 log::error!("failed to open UI: {e:#}");
@@ -369,5 +470,54 @@ mod tests {
             button: MouseButton::Left,
             button_state: MouseButtonState::Up,
         }));
+    }
+
+    #[test]
+    fn tooltip_reflects_starting_idle_and_recording_duration() {
+        assert_eq!(format_tooltip(None, 0), "GhostPerf — Starting…");
+        assert_eq!(
+            format_tooltip(
+                Some(AgentStatus {
+                    recording: false,
+                    session_id: None,
+                    started_at: None,
+                }),
+                100_000,
+            ),
+            "GhostPerf — Idle"
+        );
+        assert_eq!(
+            format_tooltip(
+                Some(AgentStatus {
+                    recording: true,
+                    session_id: Some(12),
+                    started_at: Some(1_000),
+                }),
+                46_000,
+            ),
+            "GhostPerf — Recording #12 (45s)"
+        );
+        assert_eq!(
+            format_tooltip(
+                Some(AgentStatus {
+                    recording: true,
+                    session_id: Some(12),
+                    started_at: Some(0),
+                }),
+                14 * 60 * 1000,
+            ),
+            "GhostPerf — Recording #12 (14m)"
+        );
+        assert_eq!(
+            format_tooltip(
+                Some(AgentStatus {
+                    recording: true,
+                    session_id: Some(7),
+                    started_at: Some(0),
+                }),
+                (65 * 60) * 1000,
+            ),
+            "GhostPerf — Recording #7 (1h 05m)"
+        );
     }
 }

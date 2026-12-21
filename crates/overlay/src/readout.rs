@@ -1,34 +1,28 @@
-//! What the overlay draws: a rounded dark panel with a row each for CPU,
-//! RAM and GPU (a usage bar, the figure, and the temperature where there
-//! is one), and the board's temperature under them.
-//!
-//! It used to be four lines of plain text on a square black box, which
-//! read as a debug readout. Painted directly rather than laid out with
-//! widgets, so every row and column stays put as the numbers change: a
-//! figure going from 9% to 10% mustn't shift the bar next to it.
+//! Table-driven overlay renderer: a rounded dark panel with one row per active
+//! entry in `live_reply::METRICS` (usage bar, figure, optional temperature,
+//! and optional gap-breaking sparkline underneath) plus board temperature.
 
-use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, Stroke, StrokeKind};
+use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, Shape, Stroke, StrokeKind};
 
-use crate::live_reply::LiveReading;
+use crate::history::OverlayHistory;
+use crate::live_reply::{LiveReading, MetricScale, MetricSpec, METRICS};
 
-/// Logical size of the window, which is all panel.
-pub const SIZE: (f32, f32) = (232.0, 108.0);
+pub const WIDTH: f32 = 232.0;
 
 const PAD: f32 = 12.0;
-const ROW_HEIGHT: f32 = 24.0;
+const ROW_COMPACT: f32 = 24.0;
+const ROW_WITH_SPARKLINE: f32 = 38.0;
+const SPARK_HEIGHT: f32 = 11.0;
+const BOARD_FOOTER: f32 = 14.0;
 const LABEL_WIDTH: f32 = 38.0;
 const BAR_WIDTH: f32 = 84.0;
 const BAR_HEIGHT: f32 = 5.0;
 /// Right edges of the two figure columns, from the panel's left.
 const VALUE_RIGHT: f32 = PAD + LABEL_WIDTH + BAR_WIDTH + 48.0;
-const TEMP_RIGHT: f32 = SIZE.0 - PAD;
+const TEMP_RIGHT: f32 = WIDTH - PAD;
 
-// The columns and rows fit the panel, with room for a three-digit figure
-// between the bar and the temperature. Checked at compile time, so
-// changing a size can't silently overlap them.
 const _: () = assert!(PAD + LABEL_WIDTH + BAR_WIDTH < VALUE_RIGHT - 30.0);
 const _: () = assert!(VALUE_RIGHT + 30.0 < TEMP_RIGHT);
-const _: () = assert!(PAD + 3.0 * ROW_HEIGHT + 12.0 <= SIZE.1);
 
 const TEXT: Color32 = Color32::from_rgb(0xec, 0xef, 0xf4);
 const MUTED: Color32 = Color32::from_rgb(0x9a, 0xa1, 0xae);
@@ -36,55 +30,58 @@ const TRACK: Color32 = Color32::from_rgba_premultiplied(0x30, 0x30, 0x30, 0x60);
 const NORMAL: Color32 = Color32::from_rgb(0x4c, 0xc3, 0x8a);
 const WARN: Color32 = Color32::from_rgb(0xf2, 0xc1, 0x4e);
 const HOT: Color32 = Color32::from_rgb(0xef, 0x5b, 0x5b);
+const ACCENT: Color32 = Color32::from_rgb(0x5a, 0xa2, 0xff);
 pub const EDIT_ACCENT: Color32 = Color32::from_rgb(255, 176, 32);
 
-/// One row: a usage figure and the temperature of the same part.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Meter {
-    pub label: &'static str,
-    pub pct: Option<f32>,
-    pub temp_c: Option<f32>,
+/// Returns the metrics that should currently occupy rows in the overlay panel.
+pub fn active_metrics(reading: Option<&LiveReading>, history: &OverlayHistory) -> Vec<MetricSpec> {
+    METRICS
+        .iter()
+        .copied()
+        .filter(|spec| {
+            !spec.optional
+                || reading.and_then(|r| r.value(spec.kind)).is_some()
+                || history.has_any(spec.kind)
+        })
+        .collect()
 }
 
-pub fn meters(r: &LiveReading) -> [Meter; 3] {
-    [
-        Meter {
-            label: "CPU",
-            pct: Some(r.cpu_pct),
-            temp_c: r.cpu_temp_c,
-        },
-        Meter {
-            label: "RAM",
-            pct: r.mem_used_pct,
-            temp_c: None,
-        },
-        Meter {
-            label: "GPU",
-            pct: r.gpu_pct,
-            temp_c: r.gpu_temp_c,
-        },
-    ]
+/// Derives the logical panel `(width, height)` from the active metric table
+/// and whether sparklines are enabled, keeping compact 3-row mode at `232×108`.
+pub fn panel_size(row_count: usize, show_history: bool) -> (f32, f32) {
+    let rows = row_count.max(3) as f32;
+    let row_h = if show_history {
+        ROW_WITH_SPARKLINE
+    } else {
+        ROW_COMPACT
+    };
+    let height = (PAD * 2.0 + rows * row_h + BOARD_FOOTER - 2.0).max(108.0);
+    (WIDTH, height)
 }
 
-/// `42%`, whole percent: tenths flicker too fast to read at a glance.
-pub fn format_pct(pct: Option<f32>) -> String {
-    pct.map_or_else(
-        || "—".to_string(),
-        |v| format!("{:.0}%", v.clamp(0.0, 100.0)),
-    )
+pub fn format_value(spec: &MetricSpec, val: Option<f32>) -> String {
+    match val {
+        None => "—".to_string(),
+        Some(v) => {
+            let v = match spec.scale {
+                MetricScale::Fixed(lo, hi) => v.clamp(lo, hi),
+                MetricScale::Auto { .. } => v.max(0.0),
+            };
+            format!("{v:.0}{}", spec.unit)
+        }
+    }
 }
 
 pub fn format_temp(temp_c: Option<f32>) -> String {
     temp_c.map_or_else(String::new, |t| format!("{t:.0}°"))
 }
 
-fn usage_color(pct: f32) -> Color32 {
-    if pct >= 90.0 {
-        HOT
-    } else if pct >= 70.0 {
-        WARN
-    } else {
-        NORMAL
+fn value_color(spec: &MetricSpec, val: f32) -> Color32 {
+    match spec.warn_hot {
+        Some((_warn, hot)) if val >= hot => HOT,
+        Some((warn, _)) if val >= warn => WARN,
+        Some(_) => NORMAL,
+        None => ACCENT,
     }
 }
 
@@ -100,7 +97,13 @@ fn temp_color(c: f32) -> Color32 {
 
 /// What to draw in the panel.
 pub enum Content<'a> {
-    Live(&'a LiveReading),
+    Live {
+        reading: &'a LiveReading,
+        history: &'a OverlayHistory,
+        show_history: bool,
+        history_seconds: u32,
+        max_gap_ms: i64,
+    },
     /// A one-line state ("Agent not running") under the name.
     Message(&'a str),
     /// Edit mode: how to move it and how to lock it again.
@@ -130,13 +133,29 @@ pub fn paint(painter: &egui::Painter, rect: Rect, opacity: f32, content: Content
     let figure = FontId::proportional(14.0);
 
     match content {
-        Content::Live(reading) => {
-            for (i, m) in meters(reading).iter().enumerate() {
-                let mid = PAD + ROW_HEIGHT * (i as f32 + 0.5);
+        Content::Live {
+            reading,
+            history,
+            show_history,
+            history_seconds,
+            max_gap_ms,
+        } => {
+            let rows = active_metrics(Some(reading), history);
+            let row_h = if show_history {
+                ROW_WITH_SPARKLINE
+            } else {
+                ROW_COMPACT
+            };
+            for (i, spec) in rows.iter().enumerate() {
+                let row_top = PAD + row_h * i as f32;
+                let mid = row_top + ROW_COMPACT * 0.5;
+                let val = reading.value(spec.kind);
+                let temp = reading.temp(spec.kind);
+
                 painter.text(
                     at(PAD, mid),
                     Align2::LEFT_CENTER,
-                    m.label,
+                    spec.label,
                     small.clone(),
                     fade(MUTED),
                 );
@@ -145,19 +164,25 @@ pub fn paint(painter: &egui::Painter, rect: Rect, opacity: f32, content: Content
                     egui::vec2(BAR_WIDTH, BAR_HEIGHT),
                 );
                 painter.rect_filled(track, CornerRadius::same(3), fade(TRACK));
-                if let Some(pct) = m.pct {
+                if let Some(v) = val {
+                    let frac = match spec.scale {
+                        MetricScale::Fixed(lo, hi) if hi > lo => {
+                            ((v - lo) / (hi - lo)).clamp(0.0, 1.0)
+                        }
+                        _ => (v / 240.0).clamp(0.0, 1.0),
+                    };
                     let mut fill = track;
-                    fill.set_width(BAR_WIDTH * pct.clamp(0.0, 100.0) / 100.0);
-                    painter.rect_filled(fill, CornerRadius::same(3), fade(usage_color(pct)));
+                    fill.set_width(BAR_WIDTH * frac);
+                    painter.rect_filled(fill, CornerRadius::same(3), fade(value_color(spec, v)));
                 }
                 painter.text(
                     at(VALUE_RIGHT, mid),
                     Align2::RIGHT_CENTER,
-                    format_pct(m.pct),
+                    format_value(spec, val),
                     figure.clone(),
-                    fade(if m.pct.is_some() { TEXT } else { MUTED }),
+                    fade(if val.is_some() { TEXT } else { MUTED }),
                 );
-                if let Some(t) = m.temp_c {
+                if let Some(t) = temp {
                     painter.text(
                         at(TEMP_RIGHT, mid),
                         Align2::RIGHT_CENTER,
@@ -166,10 +191,23 @@ pub fn paint(painter: &egui::Painter, rect: Rect, opacity: f32, content: Content
                         fade(temp_color(t)),
                     );
                 }
+
+                if show_history {
+                    let spark_rect = Rect::from_min_max(
+                        at(PAD + LABEL_WIDTH, row_top + ROW_COMPACT - 1.0),
+                        at(TEMP_RIGHT, row_top + ROW_COMPACT - 1.0 + SPARK_HEIGHT),
+                    );
+                    let line_color = val.map_or(MUTED, |v| value_color(spec, v));
+                    paint_sparkline(
+                        painter,
+                        spark_rect,
+                        spec.scale,
+                        &history.segments(spec.kind, history_seconds, max_gap_ms),
+                        fade(line_color),
+                        fade(TRACK),
+                    );
+                }
             }
-            // An ACPI zone: a motherboard or chassis sensor, often a fixed
-            // placeholder value (see `storage::SensorKind::Board`), so it's
-            // a footnote rather than a row of its own.
             if let Some(t) = reading.board_temp_c {
                 painter.text(
                     at(PAD, rect.height() - PAD + 2.0),
@@ -214,11 +252,65 @@ pub fn paint(painter: &egui::Painter, rect: Rect, opacity: f32, content: Content
             painter.text(
                 at(PAD, PAD + 56.0),
                 Align2::LEFT_CENTER,
-                "in the tray to lock it here",
+                "in the tray or Settings to lock",
                 small,
                 TEXT,
             );
         }
+    }
+}
+
+fn paint_sparkline(
+    painter: &egui::Painter,
+    rect: Rect,
+    scale: MetricScale,
+    segments: &[Vec<(f32, f32)>],
+    color: Color32,
+    bg: Color32,
+) {
+    painter.rect_filled(rect, CornerRadius::same(2), bg);
+    if segments.is_empty() {
+        return;
+    }
+    let (y_min, y_max) = match scale {
+        MetricScale::Fixed(lo, hi) => (lo, hi),
+        MetricScale::Auto { min_span } => {
+            let mut lo = f32::INFINITY;
+            let mut hi = f32::NEG_INFINITY;
+            for seg in segments {
+                for &(_, y) in seg {
+                    lo = lo.min(y);
+                    hi = hi.max(y);
+                }
+            }
+            if !lo.is_finite() || !hi.is_finite() {
+                return;
+            }
+            let span = (hi - lo).max(min_span);
+            let lo = (lo - span * 0.1).max(0.0);
+            (lo, lo + span * 1.1)
+        }
+    };
+    let span = (y_max - y_min).max(1e-3);
+    let inner = rect.shrink2(egui::vec2(1.0, 1.0));
+
+    for seg in segments {
+        if seg.len() == 1 {
+            let (xn, y) = seg[0];
+            let px = inner.left() + inner.width() * xn.clamp(0.0, 1.0);
+            let py = inner.bottom() - inner.height() * ((y - y_min) / span).clamp(0.0, 1.0);
+            painter.circle_filled(Pos2::new(px, py), 1.2, color);
+            continue;
+        }
+        let pts: Vec<Pos2> = seg
+            .iter()
+            .map(|&(xn, y)| {
+                let px = inner.left() + inner.width() * xn.clamp(0.0, 1.0);
+                let py = inner.bottom() - inner.height() * ((y - y_min) / span).clamp(0.0, 1.0);
+                Pos2::new(px, py)
+            })
+            .collect();
+        painter.add(Shape::line(pts, Stroke::new(1.25, color)));
     }
 }
 
@@ -231,41 +323,55 @@ mod tests {
             cpu_pct: 12.3,
             mem_used_pct: Some(45.6),
             gpu_pct: None,
-            cpu_temp_c: None,
+            cpu_temp_c: Some(64.2),
             gpu_temp_c: Some(61.5),
             board_temp_c: Some(27.9),
+            fps: None,
             age_ms: 0,
-            ts: None,
+            ts: Some(1_000),
         }
     }
 
     #[test]
-    fn a_row_each_for_cpu_ram_and_gpu() {
-        let m = meters(&reading());
+    fn active_metrics_include_optional_rows_only_when_present() {
+        let h = OverlayHistory::default();
+        let r = reading();
+        let rows = active_metrics(Some(&r), &h);
         assert_eq!(
-            m.map(|m| m.label),
-            ["CPU", "RAM", "GPU"],
-            "the board's temperature isn't a row"
+            rows.iter().map(|m| m.label).collect::<Vec<_>>(),
+            ["CPU", "RAM", "GPU"]
         );
-        assert_eq!(m[0].pct, Some(12.3));
-        assert_eq!(m[2].pct, None);
-        assert_eq!(m[2].temp_c, Some(61.5));
+
+        let mut with_fps = r;
+        with_fps.fps = Some(120.0);
+        let rows = active_metrics(Some(&with_fps), &h);
+        assert_eq!(
+            rows.iter().map(|m| m.label).collect::<Vec<_>>(),
+            ["CPU", "RAM", "GPU", "FPS"]
+        );
     }
 
     #[test]
-    fn figures_are_whole_and_missing_ones_are_dashes() {
-        assert_eq!(format_pct(Some(12.3)), "12%");
-        assert_eq!(format_pct(Some(99.6)), "100%");
-        assert_eq!(format_pct(None), "—");
+    fn panel_size_derives_height_from_row_count_and_sparkline_setting() {
+        assert_eq!(panel_size(3, false), (232.0, 108.0));
+        let (w, h_spark) = panel_size(3, true);
+        assert_eq!(w, 232.0);
+        assert!(h_spark > 108.0);
+        assert!(panel_size(4, true).1 > h_spark);
+    }
+
+    #[test]
+    fn figures_and_colors_match_metric_specs() {
+        assert_eq!(format_value(&METRICS[0], Some(12.3)), "12%");
+        assert_eq!(format_value(&METRICS[0], Some(99.6)), "100%");
+        assert_eq!(format_value(&METRICS[0], None), "—");
+        assert_eq!(format_value(&METRICS[3], Some(143.7)), "144");
         assert_eq!(format_temp(Some(61.5)), "62°");
         assert_eq!(format_temp(None), "");
-    }
 
-    #[test]
-    fn colors_step_up_with_load_and_heat() {
-        assert_eq!(usage_color(40.0), NORMAL);
-        assert_eq!(usage_color(75.0), WARN);
-        assert_eq!(usage_color(95.0), HOT);
+        assert_eq!(value_color(&METRICS[0], 40.0), NORMAL);
+        assert_eq!(value_color(&METRICS[0], 75.0), WARN);
+        assert_eq!(value_color(&METRICS[0], 95.0), HOT);
         assert_eq!(temp_color(60.0), MUTED);
         assert_eq!(temp_color(80.0), WARN);
         assert_eq!(temp_color(90.0), HOT);

@@ -11,7 +11,7 @@ use crate::data::Db;
 use crate::export;
 use crate::format::{
     format_celsius, format_datetime, format_duration, format_mb, format_mhz, format_pct,
-    format_per_sec, format_queue, format_rate,
+    format_per_sec, format_queue, format_rate, format_wall_time,
 };
 use crate::live;
 use crate::process_agg::{aggregate_processes, sort_processes, ProcessAgg, ProcessSort};
@@ -278,11 +278,19 @@ fn timeline_selection_range(
     (hi - lo >= MIN_TIMELINE_SELECTION_SECS).then_some((lo, hi))
 }
 
+/// Formats a chart hover timestamp showing both wall-clock time (`HH:MM:SS`)
+/// and elapsed seconds since session start (`+16.0 s`).
+fn format_hover_time(started_at: i64, x_secs: f64) -> String {
+    let ts_ms = started_at + (x_secs * 1000.0).round() as i64;
+    format!("{} (+{x_secs:.1} s)", format_wall_time(ts_ms))
+}
+
 /// The CPU chart's hover. Every per-processor line has the same name, so
 /// which processor it is comes from finding the point under the cursor in
 /// `cores`: `CPU 3: 45%`, or `CPU 3, CPU 7: 45%` when lines meet there.
 fn cpu_hover_label(
     pos: &HoverPosition<'_>,
+    started_at: i64,
     cores: &[Vec<PlotPoint>],
     event_kinds: &[String],
 ) -> Option<String> {
@@ -306,15 +314,15 @@ fn cpu_hover_label(
                 .collect();
             if !names.is_empty() {
                 return Some(format!(
-                    "{}: {}\n{:.1} s",
+                    "{}: {}\n{}",
                     names.join(", "),
                     format_pct(position.y),
-                    position.x
+                    format_hover_time(started_at, position.x)
                 ));
             }
         }
     }
-    hover_label(pos, format_pct, event_kinds)
+    hover_label(pos, started_at, format_pct, event_kinds)
 }
 
 /// Y grid step sizes for `egui_plot::uniform_grid_spacer`: the smallest of
@@ -352,6 +360,7 @@ fn nice_grid_steps(input: egui_plot::GridInput) -> [f64; 3] {
 /// the "value" of a vertical line is only wherever the cursor happens to be.
 fn hover_label(
     pos: &HoverPosition<'_>,
+    started_at: i64,
     fmt: fn(f64) -> String,
     event_kinds: &[String],
 ) -> Option<String> {
@@ -361,15 +370,27 @@ fn hover_label(
             position,
             ..
         } if event_kinds.iter().any(|k| k == plot_name) => {
-            format!("{}\n{:.1} s", event_label(plot_name), position.x)
+            format!(
+                "{}\n{}",
+                event_label(plot_name),
+                format_hover_time(started_at, position.x)
+            )
         }
         HoverPosition::NearDataPoint {
             plot_name,
             position,
             ..
-        } => format!("{plot_name}: {}\n{:.1} s", fmt(position.y), position.x),
+        } => format!(
+            "{plot_name}: {}\n{}",
+            fmt(position.y),
+            format_hover_time(started_at, position.x)
+        ),
         HoverPosition::Elsewhere { position } => {
-            format!("{}\n{:.1} s", fmt(position.y), position.x)
+            format!(
+                "{}\n{}",
+                fmt(position.y),
+                format_hover_time(started_at, position.x)
+            )
         }
     })
 }
@@ -380,6 +401,7 @@ fn hover_label(
 /// series is sliced or downsampled.
 fn mem_hover_label(
     pos: &HoverPosition<'_>,
+    started_at: i64,
     mem_series: &SeriesSlice<'_>,
     all_mem_mb: &[(f32, f32)],
     event_kinds: &[String],
@@ -396,16 +418,16 @@ fn mem_hover_label(
                 .and_then(|orig| all_mem_mb.get(orig))
             {
                 return Some(format!(
-                    "{MEM_SERIES}: {} ({} of {})\n{:.1} s",
+                    "{MEM_SERIES}: {} ({} of {})\n{}",
                     format_pct(position.y),
                     format_mb(used as f64),
                     format_mb(total as f64),
-                    position.x
+                    format_hover_time(started_at, position.x)
                 ));
             }
         }
     }
-    hover_label(pos, format_pct, event_kinds)
+    hover_label(pos, started_at, format_pct, event_kinds)
 }
 
 /// The CPU performance chart's hover adds the clock behind the percentage:
@@ -413,6 +435,7 @@ fn mem_hover_label(
 /// to `all_freq_mhz`, as in [`mem_hover_label`].
 fn perf_hover_label(
     pos: &HoverPosition<'_>,
+    started_at: i64,
     perf_series: &SeriesSlice<'_>,
     all_freq_mhz: &[f32],
     event_kinds: &[String],
@@ -429,21 +452,21 @@ fn perf_hover_label(
                 .and_then(|orig| all_freq_mhz.get(orig))
             {
                 return Some(format!(
-                    "{PERF_SERIES}: {} ({})\n{:.1} s",
+                    "{PERF_SERIES}: {} ({})\n{}",
                     format_pct(position.y),
                     format_mhz(mhz as f64),
-                    position.x
+                    format_hover_time(started_at, position.x)
                 ));
             }
         }
     }
-    hover_label(pos, format_pct, event_kinds)
+    hover_label(pos, started_at, format_pct, event_kinds)
 }
 
 /// Formats an event's numeric `value` in its natural unit for the Events table.
 fn format_event_value(kind: &str, value: f64) -> String {
     match kind {
-        "stall" => {
+        "stall" | "frametime_spike" => {
             if value >= 1000.0 {
                 format!("{:.2} s", value / 1000.0)
             } else {
@@ -451,6 +474,7 @@ fn format_event_value(kind: &str, value: f64) -> String {
             }
         }
         "system_sleep" => format_duration(0, Some(value.round().max(0.0) as i64)),
+        "bookmark" => "—".to_string(),
         "cpu_spike" | "mem_spike" | "cpu_throttle" => format!("{value:.1}%"),
         "temp_spike" => format!("{value:.1} °C"),
         k if k.starts_with("eventlog_") => "—".to_string(),
@@ -508,6 +532,8 @@ fn event_color(kind: &str) -> Color32 {
     match kind {
         "stall" => theme::WARN,
         "system_sleep" => Color32::from_rgb(0x7c, 0x93, 0xb8),
+        "bookmark" => theme::GOOD,
+        "frametime_spike" => Color32::from_rgb(0xff, 0x5c, 0x8a),
         "cpu_spike" => theme::BAD,
         "mem_spike" => Color32::from_rgb(0xc0, 0x7b, 0xf2),
         "temp_spike" => Color32::from_rgb(0xff, 0x7a, 0x45),
@@ -672,6 +698,7 @@ enum TimelineAction {
 fn timeline(
     ui: &mut egui::Ui,
     session_id: i64,
+    started_at: i64,
     points: &[PlotPoint],
     session_x: Option<(f64, f64)>,
     selection: &mut Option<(f64, f64)>,
@@ -690,14 +717,16 @@ fn timeline(
         .show_grid([false, false])
         .y_axis_min_width(Y_AXIS_WIDTH)
         .y_axis_formatter(|_mark, _range| String::new())
-        .x_axis_formatter(|mark, _range| format!("{:.0} s", mark.value))
+        .x_axis_formatter(move |mark, _range| {
+            format_wall_time(started_at + (mark.value * 1000.0).round() as i64)
+        })
         .include_y(0.0)
-        .label_formatter(|pos| {
+        .label_formatter(move |pos| {
             let x = match pos {
                 HoverPosition::NearDataPoint { position, .. }
                 | HoverPosition::Elsewhere { position } => position.x,
             };
-            Some(format!("{x:.1} s"))
+            Some(format_hover_time(started_at, x))
         })
         .allow_drag(false)
         .allow_zoom(false)
@@ -802,6 +831,10 @@ pub struct DetailView {
     /// Brush-selected window, in seconds-since-session-start (the same unit
     /// used for the plots' x axis) — `None` means "whole session".
     selection: Option<(f64, f64)>,
+    /// Most recent visible x-range of the stacked charts (clamped to the
+    /// session bounds), so the "Use visible chart range" button in the
+    /// Processes table can filter to the zoomed view in one click.
+    last_chart_x: Option<(f64, f64)>,
     drag_start: Option<f64>,
     /// The label being typed, while renaming.
     renaming: Option<String>,
@@ -862,6 +895,7 @@ impl DetailView {
             event_filter: None,
             show_all_events: false,
             selection: None,
+            last_chart_x: None,
             drag_start: None,
             renaming: None,
             export_status: None,
@@ -1405,6 +1439,20 @@ impl DetailView {
             }
             trailing.show_right(ui, |ui| {
                 if self.live.is_some() {
+                    if ui
+                        .button("Bookmark")
+                        .on_hover_text("Stamp a bookmark event at the current instant")
+                        .clicked()
+                    {
+                        if let Some(port) =
+                            agent_config::read_port_file(&agent_config::port_file_path())
+                        {
+                            if let Err(e) = agent_config::send_command(port, "mark Manual bookmark")
+                            {
+                                self.status = Some(format!("Bookmark failed: {e:#}"));
+                            }
+                        }
+                    }
                     if self.follow {
                         ui.label(theme::caption(format!(
                             "Following the last {:.0} minutes",
@@ -1565,6 +1613,7 @@ impl DetailView {
         // right-drag-to-box-zoom (both on by default) still cover "zoom/pan
         // on charts" without the wheel.
         let last = kinds.last().copied();
+        let started_at = self.session.started_at;
         let chart = |kind: ChartKind, fmt: fn(f64) -> String| {
             let event_kinds = event_kinds.clone();
             let plot = Plot::new((kind.title(), session_id)).id(chart_plot_id(session_id, kind));
@@ -1587,10 +1636,12 @@ impl DetailView {
                 .link_cursor(link_group, [true, false])
                 .y_axis_min_width(Y_AXIS_WIDTH)
                 .y_axis_formatter(move |mark, _range| fmt(mark.value))
-                .x_axis_formatter(|mark, _range| format!("{:.0} s", mark.value))
+                .x_axis_formatter(move |mark, _range| {
+                    format_wall_time(started_at + (mark.value * 1000.0).round() as i64)
+                })
                 .y_grid_spacer(egui_plot::uniform_grid_spacer(nice_grid_steps))
                 .include_y(0.0)
-                .label_formatter(move |pos| hover_label(pos, fmt, &event_kinds))
+                .label_formatter(move |pos| hover_label(pos, started_at, fmt, &event_kinds))
         };
 
         let mut show_cores = self.show_cores;
@@ -1613,7 +1664,7 @@ impl DetailView {
                             .y_grid_spacer(percent_grid)
                             .y_axis_formatter(percent_axis_label)
                             .label_formatter(move |pos| {
-                                cpu_hover_label(pos, &data.cores, &cpu_kinds)
+                                cpu_hover_label(pos, started_at, &data.cores, &cpu_kinds)
                             })
                             .show(ui, |plot_ui| {
                                 // Before the total, so it's drawn on top.
@@ -1650,7 +1701,13 @@ impl DetailView {
                             .y_grid_spacer(percent_grid)
                             .y_axis_formatter(percent_axis_label)
                             .label_formatter(|pos| {
-                                mem_hover_label(pos, &mem_series, &data.mem_mb, &mem_kinds)
+                                mem_hover_label(
+                                    pos,
+                                    started_at,
+                                    &mem_series,
+                                    &data.mem_mb,
+                                    &mem_kinds,
+                                )
                             })
                             .show(ui, |plot_ui| {
                                 plot_ui.line(main_line(MEM_SERIES, mem_series.points(), true));
@@ -1735,6 +1792,7 @@ impl DetailView {
                             .label_formatter(|pos| {
                                 perf_hover_label(
                                     pos,
+                                    started_at,
                                     &perf_series,
                                     &data.perf_freq_mhz,
                                     &perf_kinds,
@@ -1827,6 +1885,9 @@ impl DetailView {
             }
         }
         self.show_cores = show_cores;
+        self.last_chart_x = first_x
+            .get()
+            .and_then(|(a, b)| timeline_selection_range(a, b, session_x));
         if let Some(range) = moved_from_follow.get() {
             log::info!("chart moved to {range:?}; no longer following");
             self.follow = false;
@@ -1885,6 +1946,7 @@ impl DetailView {
         let timeline_action = timeline(
             ui,
             session_id,
+            started_at,
             timeline_cpu.points(),
             session_x,
             &mut self.selection,
@@ -2086,7 +2148,10 @@ impl DetailView {
 
     fn process_table(&mut self, ui: &mut egui::Ui) {
         let session_id = self.session.id;
+        let started_at = self.session.started_at;
         let selection = self.selection;
+        let last_chart_x = self.last_chart_x;
+        let mut next_selection = selection;
         let mut show_all = self.show_all_processes;
         let mut sort_key = self.process_sort;
         let mut sort_desc = self.process_sort_desc;
@@ -2104,10 +2169,42 @@ impl DetailView {
                  to sort. Δ columns show start→end growth across the window to highlight leaks.",
             );
             ui.label(theme::caption(match selection {
-                Some((a, b)) => format!("{a:.1} s – {b:.1} s"),
+                Some((a, b)) => format!(
+                    "{} – {} (+{a:.1} s – +{b:.1} s)",
+                    format_wall_time(started_at + (a * 1000.0).round() as i64),
+                    format_wall_time(started_at + (b * 1000.0).round() as i64),
+                ),
                 None => "whole session".to_string(),
             }));
+            if let Some(visible_range) = last_chart_x {
+                let already_selected =
+                    selection.is_some_and(|sel| !live::bounds_moved(sel, visible_range));
+                if ui
+                    .add_enabled(
+                        !already_selected,
+                        egui::Button::new("Use visible chart range").small(),
+                    )
+                    .on_hover_text(
+                        "Filter the process list to the charts' currently visible time range",
+                    )
+                    .clicked()
+                {
+                    next_selection = Some(visible_range);
+                }
+            }
+            if selection.is_some()
+                && ui
+                    .small_button("Whole session")
+                    .on_hover_text("Show processes across the entire session")
+                    .clicked()
+            {
+                next_selection = None;
+            }
         });
+        if next_selection != selection {
+            self.selection = next_selection;
+            return;
+        }
         if total == 0 {
             ui.weak("No process figures in this range.");
             return;
@@ -2362,6 +2459,7 @@ mod tests {
 
     #[test]
     fn memory_hover_shows_percent_and_absolute_megabytes() {
+        let started_at = 1_794_916_800_000;
         let mem_points = [PlotPoint::new(16.0, 30.6), PlotPoint::new(17.4, 34.97)];
         let mem_mb = [(20_000.0, 65_329.0), (22_848.0, 65_329.0)];
         let borrowed = SeriesSlice::Borrowed {
@@ -2373,9 +2471,10 @@ mod tests {
             position: egui_plot::PlotPoint::new(17.4, 34.97),
             index: 1,
         };
+        let expected_time = format_hover_time(started_at, 17.4);
         assert_eq!(
-            mem_hover_label(&pos, &borrowed, &mem_mb, &[]).as_deref(),
-            Some("Memory: 35% (22848 MB of 65329 MB)\n17.4 s")
+            mem_hover_label(&pos, started_at, &borrowed, &mem_mb, &[]).as_deref(),
+            Some(format!("Memory: 35% (22848 MB of 65329 MB)\n{expected_time}").as_str())
         );
         // Downsampled hover index maps back through `orig_indices`.
         let downsampled = SeriesSlice::Downsampled {
@@ -2388,8 +2487,8 @@ mod tests {
             index: 0,
         };
         assert_eq!(
-            mem_hover_label(&pos_ds, &downsampled, &mem_mb, &[]).as_deref(),
-            Some("Memory: 35% (22848 MB of 65329 MB)\n17.4 s")
+            mem_hover_label(&pos_ds, started_at, &downsampled, &mem_mb, &[]).as_deref(),
+            Some(format!("Memory: 35% (22848 MB of 65329 MB)\n{expected_time}").as_str())
         );
         // Event markers on the memory chart hover as what happened + time.
         let kinds = vec!["mem_spike".to_string()];
@@ -2399,13 +2498,14 @@ mod tests {
             index: 0,
         };
         assert_eq!(
-            mem_hover_label(&pos, &borrowed, &mem_mb, &kinds).as_deref(),
-            Some("Memory spike\n3.0 s")
+            mem_hover_label(&pos, started_at, &borrowed, &mem_mb, &kinds).as_deref(),
+            Some(format!("Memory spike\n{}", format_hover_time(started_at, 3.0)).as_str())
         );
     }
 
     #[test]
     fn per_core_hover_names_the_processor() {
+        let started_at = 1_794_916_800_000;
         let core = |ys: &[f64]| -> Vec<PlotPoint> {
             ys.iter()
                 .enumerate()
@@ -2418,13 +2518,14 @@ mod tests {
             position: PlotPoint::new(x, y),
             index: 0,
         };
+        let t1 = format_hover_time(started_at, 1.0);
         assert_eq!(
-            cpu_hover_label(&at(1.0, 75.5), &cores, &[]).as_deref(),
-            Some("CPU 1: 76%\n1.0 s")
+            cpu_hover_label(&at(1.0, 75.5), started_at, &cores, &[]).as_deref(),
+            Some(format!("CPU 1: 76%\n{t1}").as_str())
         );
         assert_eq!(
-            cpu_hover_label(&at(1.0, 40.0), &cores, &[]).as_deref(),
-            Some("CPU 0, CPU 2: 40%\n1.0 s"),
+            cpu_hover_label(&at(1.0, 40.0), started_at, &cores, &[]).as_deref(),
+            Some(format!("CPU 0, CPU 2: 40%\n{t1}").as_str()),
             "lines meeting at the point"
         );
         // The total is labelled as before.
@@ -2434,13 +2535,14 @@ mod tests {
             index: 1,
         };
         assert_eq!(
-            cpu_hover_label(&total, &cores, &[]).as_deref(),
-            Some("CPU: 52%\n1.0 s")
+            cpu_hover_label(&total, started_at, &cores, &[]).as_deref(),
+            Some(format!("CPU: 52%\n{t1}").as_str())
         );
     }
 
     #[test]
     fn cpu_performance_hover_shows_the_clock() {
+        let started_at = 1_794_916_800_000;
         let perf_points = [PlotPoint::new(11.0, 100.0), PlotPoint::new(12.0, 106.9)];
         let freqs = [3600.0, 3850.1];
         let borrowed = SeriesSlice::Borrowed {
@@ -2452,9 +2554,10 @@ mod tests {
             position: egui_plot::PlotPoint::new(12.0, 106.9),
             index: 1,
         };
+        let t12 = format_hover_time(started_at, 12.0);
         assert_eq!(
-            perf_hover_label(&pos, &borrowed, &freqs, &[]).as_deref(),
-            Some("Performance: 107% (3.85 GHz)\n12.0 s")
+            perf_hover_label(&pos, started_at, &borrowed, &freqs, &[]).as_deref(),
+            Some(format!("Performance: 107% (3.85 GHz)\n{t12}").as_str())
         );
         // The limit line is a plain percentage.
         let pos = HoverPosition::NearDataPoint {
@@ -2463,13 +2566,14 @@ mod tests {
             index: 1,
         };
         assert_eq!(
-            perf_hover_label(&pos, &borrowed, &freqs, &[]).as_deref(),
-            Some("Limit: 100%\n12.0 s")
+            perf_hover_label(&pos, started_at, &borrowed, &freqs, &[]).as_deref(),
+            Some(format!("Limit: 100%\n{t12}").as_str())
         );
     }
 
     #[test]
     fn event_markers_hover_with_what_and_when_only() {
+        let started_at = 1_794_916_800_000;
         let kinds = vec!["cpu_spike".to_string()];
         let pos = HoverPosition::NearDataPoint {
             plot_name: "cpu_spike",
@@ -2477,8 +2581,8 @@ mod tests {
             index: 0,
         };
         assert_eq!(
-            hover_label(&pos, format_pct, &kinds).as_deref(),
-            Some("CPU spike\n17.4 s")
+            hover_label(&pos, started_at, format_pct, &kinds).as_deref(),
+            Some(format!("CPU spike\n{}", format_hover_time(started_at, 17.4)).as_str())
         );
         let pos = HoverPosition::NearDataPoint {
             plot_name: "Read",
@@ -2486,8 +2590,8 @@ mod tests {
             index: 3,
         };
         assert_eq!(
-            hover_label(&pos, format_rate, &kinds).as_deref(),
-            Some("Read: 22 MB/s\n16.0 s")
+            hover_label(&pos, started_at, format_rate, &kinds).as_deref(),
+            Some(format!("Read: 22 MB/s\n{}", format_hover_time(started_at, 16.0)).as_str())
         );
     }
 
@@ -2650,6 +2754,7 @@ mod tests {
             event_filter: None,
             show_all_events: false,
             selection: None,
+            last_chart_x: None,
             drag_start: None,
             renaming: None,
             export_status: None,

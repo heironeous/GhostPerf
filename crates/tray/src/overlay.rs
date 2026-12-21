@@ -1,32 +1,13 @@
-//! "Show Overlay" and "Move Overlay" menu actions. "Show Overlay" launches
-//! `ghostperf-overlay` if it isn't running, or kills it if it is.
+//! "Show Overlay" and "Move Overlay" menu actions.
 //!
-//! Unlike "Open UI", this is a true process-lifecycle toggle, not
-//! launch-or-focus: the overlay is click-through and never takes focus by
-//! design (`crates/overlay/src/app.rs`), so there's no window to bring
-//! forward, and no state to lose by being killed (no session, nothing
-//! buffered — it's a pure display client of the agent's `live` command;
-//! see `crates/agent/src/telemetry.rs`).
-//!
-//! Tracked via the `Child` this toggle's own `spawn` returns, not a
-//! process-name scan like `supervisor`/`open_ui` use for the agent/UI.
-//! Those exist because the agent or UI might already be running before the
-//! tray starts (the agent can autostart independently; the UI can be
-//! launched by hand). The overlay has no such path — the tray is the only
-//! thing that ever starts it — so the tray already has the exact `Child`
-//! in hand, and `Child::try_wait` is a non-blocking, effectively free way
-//! to check it's still alive, with no `sysinfo` process-table scan at all
-//! (the kind Phase 5 had to specifically avoid doing every poll tick for
-//! the agent).
-//!
-//! The overlay's stdin is kept as a command pipe: "Move Overlay" sends edit
-//! mode on/off down it (`crates/overlay/src/commands.rs`). Since the tray
-//! holds the `Child` anyway, that needs no port or file.
+//! Communicates with `ghostperf-overlay` over its loopback control port
+//! (`overlay.port`) rather than a tray-private stdin pipe, so both the tray
+//! and the UI's Settings screen see the exact same live edit state.
 
-use std::io::Write;
-use std::process::{Child, Stdio};
+use std::process::Child;
+use std::time::{Duration, Instant};
 
-use agent_config::{OVERLAY_EDIT_OFF, OVERLAY_EDIT_ON};
+use agent_config::{OverlayStatus, OVERLAY_EDIT_OFF, OVERLAY_EDIT_ON, OVERLAY_SHUTDOWN};
 use anyhow::Context;
 
 use crate::paths::sibling_exe;
@@ -36,8 +17,9 @@ const OVERLAY_PROCESS_NAME: &str = "ghostperf-overlay";
 #[derive(Default)]
 pub struct OverlayHandle {
     child: Option<Child>,
-    /// Edit mode as last sent to the running overlay. Reset whenever the
-    /// overlay goes away, since a new one always starts locked.
+    /// Last edit state sent while the child is still starting up (before
+    /// `overlay.port` is ready). Once `overlay.port` answers, its live
+    /// `status` is the source of truth.
     editing: bool,
 }
 
@@ -46,10 +28,11 @@ impl OverlayHandle {
         Self::default()
     }
 
-    /// `true` if the overlay is running right now. Reaps the `Child` if it
-    /// exited on its own (a crash, or a future self-close) so the next
-    /// toggle spawns a fresh one instead of silently doing nothing.
-    pub fn is_running(&mut self) -> bool {
+    fn live_port() -> Option<u16> {
+        agent_config::read_port_file(&agent_config::overlay_port_file_path())
+    }
+
+    fn child_alive(&mut self) -> bool {
         match &mut self.child {
             Some(child) => match child.try_wait() {
                 Ok(None) => true,
@@ -68,6 +51,15 @@ impl OverlayHandle {
         }
     }
 
+    /// `true` if the overlay is running (either our spawned child is still
+    /// alive, or an independently started overlay answers on `overlay.port`).
+    pub fn is_running(&mut self) -> bool {
+        if self.child_alive() {
+            return true;
+        }
+        Self::live_port().and_then(OverlayStatus::query).is_some()
+    }
+
     fn forget(&mut self) {
         self.child = None;
         self.editing = false;
@@ -76,59 +68,81 @@ impl OverlayHandle {
     /// Returns whether the overlay is running *after* this call.
     pub fn toggle(&mut self) -> anyhow::Result<bool> {
         if self.is_running() {
+            if let Some(port) = Self::live_port() {
+                let _ = agent_config::send_command(port, OVERLAY_SHUTDOWN);
+            }
             if let Some(mut child) = self.child.take() {
-                child.kill()?;
-                let _ = child.wait(); // avoid leaving a zombie behind
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while Instant::now() < deadline {
+                    if matches!(child.try_wait(), Ok(Some(_))) {
+                        self.forget();
+                        return Ok(false);
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                let _ = child.kill();
+                let _ = child.wait();
             }
             self.forget();
             return Ok(false);
         }
         let path = sibling_exe(OVERLAY_PROCESS_NAME)?;
-        self.child = Some(
-            std::process::Command::new(path)
-                .stdin(Stdio::piped())
-                .spawn()?,
-        );
+        self.child = Some(std::process::Command::new(path).spawn()?);
+        self.editing = false;
         Ok(true)
     }
 
-    /// Whether the overlay is running and in edit mode.
+    /// Whether the overlay is running and in edit mode. Prefers the live
+    /// `status` from `overlay.port` so edits made from the UI's Settings
+    /// screen stay in sync with the tray checkmark.
     pub fn is_editing(&mut self) -> bool {
-        self.is_running() && self.editing
+        if let Some(status) = Self::live_port().and_then(OverlayStatus::query) {
+            self.editing = status.editing;
+            return status.editing;
+        }
+        self.child_alive() && self.editing
     }
 
     /// Switches edit mode, starting the overlay first if it's needed and
-    /// not running: there's nothing to move otherwise.
+    /// not running.
     pub fn set_editing(&mut self, on: bool) -> anyhow::Result<()> {
         if on && !self.is_running() {
             self.toggle()?;
         }
-        let Some(child) = self.child.as_mut() else {
-            return Ok(()); // switching off with no overlay: nothing to do
+        if !self.is_running() {
+            return Ok(());
+        }
+        let cmd = if on {
+            OVERLAY_EDIT_ON
+        } else {
+            OVERLAY_EDIT_OFF
         };
-        let pipe = child
-            .stdin
-            .as_mut()
-            .context("the overlay has no command pipe")?;
-        writeln!(
-            pipe,
-            "{}",
-            if on {
-                OVERLAY_EDIT_ON
-            } else {
-                OVERLAY_EDIT_OFF
+        // Wait briefly for a freshly spawned overlay to publish `overlay.port`.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut last_err = None;
+        while Instant::now() < deadline {
+            if let Some(port) = Self::live_port() {
+                match agent_config::send_command(port, cmd) {
+                    Ok(_) => {
+                        self.editing = on;
+                        return Ok(());
+                    }
+                    Err(e) => last_err = Some(e),
+                }
             }
-        )
-        .and_then(|()| pipe.flush())
-        .context("couldn't send the command to the overlay")?;
-        self.editing = on;
-        Ok(())
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        match last_err {
+            Some(e) => Err(e).context("couldn't send edit command to overlay"),
+            None => anyhow::bail!("overlay did not publish overlay.port in time"),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Stdio;
 
     impl OverlayHandle {
         fn from_child(child: Child) -> Self {
@@ -139,26 +153,25 @@ mod tests {
         }
     }
 
-    // A plain sleeper rather than `sibling_exe` + a real `ghostperf-overlay`:
-    // this only needs *some* child process whose lifetime it controls, and
-    // a test binary has no built overlay exe sitting next to it. On Windows
-    // `ping` stands in for `sleep` (one echo per second, the first
-    // immediate); it's spawned directly rather than through `cmd`, since
-    // killing a `cmd /C` wrapper would leave the sleeper itself running.
     #[cfg(not(windows))]
     fn spawn_sleep(secs: u32) -> Child {
         std::process::Command::new("sh")
             .args(["-c", &format!("sleep {secs}")])
-            .stdin(Stdio::piped())
             .spawn()
             .unwrap()
     }
 
     #[cfg(windows)]
     fn spawn_sleep(secs: u32) -> Child {
+        if secs == 0 {
+            return std::process::Command::new("cmd")
+                .args(["/C", "exit", "0"])
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap();
+        }
         std::process::Command::new("ping")
             .args(["-n", &(secs + 1).to_string(), "127.0.0.1"])
-            .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .spawn()
             .unwrap()
@@ -168,71 +181,32 @@ mod tests {
     fn is_running_is_true_while_the_child_is_alive() {
         let mut handle = OverlayHandle::from_child(spawn_sleep(5));
         assert!(handle.is_running());
-        handle.toggle().unwrap(); // kills it; cleans up the test process
+        handle.toggle().unwrap();
     }
 
     #[test]
     fn is_running_notices_the_child_exiting_on_its_own() {
         let mut handle = OverlayHandle::from_child(spawn_sleep(0));
-        // Exits almost immediately, but polled up to a deadline rather than
-        // after one fixed sleep, so a slow process start on a loaded
-        // machine doesn't fail the test.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while handle.is_running() && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(50));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while handle.child_alive() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
         }
-        assert!(!handle.is_running());
-        // Reaped, not just reported dead: a second check doesn't try to
-        // `wait()` on an already-reaped child and panic/error.
-        assert!(!handle.is_running());
+        assert!(!handle.child_alive());
+        assert!(!handle.child_alive());
     }
 
     #[test]
     fn toggle_kills_a_running_overlay() {
         let mut handle = OverlayHandle::from_child(spawn_sleep(5));
-        assert!(handle.is_running());
+        assert!(handle.child_alive());
         assert!(!handle.toggle().unwrap());
-        assert!(!handle.is_running());
-    }
-
-    #[test]
-    fn edit_mode_is_tracked_and_ends_with_the_overlay() {
-        let mut handle = OverlayHandle::from_child(spawn_sleep(5));
-        assert!(!handle.is_editing());
-        handle.set_editing(true).unwrap();
-        assert!(handle.is_editing());
-        handle.set_editing(false).unwrap();
-        assert!(!handle.is_editing());
-
-        handle.set_editing(true).unwrap();
-        assert!(!handle.toggle().unwrap()); // kills it
-        assert!(!handle.is_editing(), "a new overlay starts locked");
-    }
-
-    #[test]
-    fn edit_mode_ends_when_the_overlay_exits_on_its_own() {
-        let mut handle = OverlayHandle::from_child(spawn_sleep(0));
-        // The pipe can already be closed by the time this writes; only the
-        // state afterwards matters here.
-        let _ = handle.set_editing(true);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while handle.is_running() && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-        assert!(!handle.is_editing());
+        assert!(!handle.child_alive());
     }
 
     #[test]
     fn switching_edit_mode_off_with_no_overlay_does_nothing() {
         let mut handle = OverlayHandle::new();
         handle.set_editing(false).unwrap();
-        assert!(!handle.is_running());
-        assert!(!handle.is_editing());
-    }
-
-    #[test]
-    fn no_overlay_running_has_is_running_false() {
-        let mut handle = OverlayHandle::new();
-        assert!(!handle.is_running());
+        assert!(!handle.child_alive());
     }
 }

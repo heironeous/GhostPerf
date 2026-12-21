@@ -8,6 +8,7 @@ mod eventlog;
 mod ipc;
 mod live;
 mod platform;
+mod ring_buffer;
 mod sampler;
 mod sampling_loop;
 mod stall;
@@ -126,8 +127,9 @@ fn run() -> anyhow::Result<()> {
             // (see `Telemetry::sampler_idle`): this closure is what the loop
             // checks every few ms while idle, so it's where idleness shows.
             let active = || {
-                let active =
-                    recording_flag.load(Ordering::SeqCst) || telemetry.wants_samples(now_millis());
+                let active = recording_flag.load(Ordering::SeqCst)
+                    || live.flight_recorder_enabled()
+                    || telemetry.wants_samples(now_millis());
                 if !active {
                     telemetry.sampler_idle();
                 }
@@ -167,7 +169,14 @@ fn run() -> anyhow::Result<()> {
     {
         let core_tx = core_tx.clone();
         let recording_flag = recording_flag.clone();
-        std::thread::spawn(move || stall::run(core_tx, recording_flag, || live.stall_timing()));
+        let live = live.clone();
+        std::thread::spawn(move || {
+            stall::run(
+                core_tx,
+                || recording_flag.load(Ordering::SeqCst) || live.flight_recorder_enabled(),
+                || live.stall_timing(),
+            );
+        });
     }
 
     // The control thread owns the shutdown path: once `core::run` returns

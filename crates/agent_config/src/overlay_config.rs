@@ -47,6 +47,10 @@ pub struct OverlayConfig {
     /// Ignored, with the corner used instead, if it's no longer on any
     /// monitor (e.g. one that has since been unplugged).
     pub position: Option<[f64; 2]>,
+    /// Whether to draw compact history sparklines under the live usage bars.
+    pub show_history: bool,
+    /// Seconds of history kept in the overlay's sparkline ring buffer.
+    pub history_seconds: u32,
 }
 
 impl Default for OverlayConfig {
@@ -59,15 +63,19 @@ impl Default for OverlayConfig {
             refresh_interval_ms: 500,
             hotkey: "Ctrl+Alt+O".to_string(),
             position: None,
+            show_history: true,
+            history_seconds: 60,
         }
     }
 }
 
-/// The commands the tray sends the overlay, one per line on its stdin: the
-/// tray launches the overlay and keeps the pipe, so this needs no port or
-/// file. Here so both ends spell them the same.
+/// Commands accepted on the overlay's loopback control port (`overlay.port`),
+/// shared so tray, UI Settings, and overlay agree on the exact wire spelling.
 pub const OVERLAY_EDIT_ON: &str = "edit on";
 pub const OVERLAY_EDIT_OFF: &str = "edit off";
+pub const OVERLAY_RELOAD: &str = "reload";
+pub const OVERLAY_STATUS: &str = "status";
+pub const OVERLAY_SHUTDOWN: &str = "shutdown";
 
 impl OverlayConfig {
     pub fn load_or_default(path: impl AsRef<Path>) -> anyhow::Result<Self> {

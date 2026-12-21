@@ -76,6 +76,8 @@ pub fn event_label(kind: &str) -> String {
     match kind {
         "stall" => "Stall".into(),
         "system_sleep" => "System sleep".into(),
+        "bookmark" => "Bookmark".into(),
+        "frametime_spike" => "Frametime spike".into(),
         "cpu_spike" => "CPU spike".into(),
         "mem_spike" => "Memory spike".into(),
         "temp_spike" => "Temperature spike".into(),

@@ -6,6 +6,7 @@
 
 mod app;
 mod commands;
+mod history;
 mod live_reply;
 mod native_window;
 mod poller;
@@ -57,7 +58,13 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             let window = native_window::NativeWindow::new(cc);
-            let commands = commands::listen(cc.egui_ctx.clone());
+            let control = match commands::start(cc.egui_ctx.clone()) {
+                Ok(c) => Some(c),
+                Err(e) => {
+                    log::error!("failed to start overlay control server: {e:#}");
+                    None
+                }
+            };
             let poller = poller::Poller::start(cc.egui_ctx.clone(), app::refresh_interval(&config));
             Ok(Box::new(app::OverlayApp::new(
                 config,
@@ -65,7 +72,7 @@ fn main() -> eframe::Result {
                 manager,
                 hotkey.map(|hk| hk.id()),
                 window,
-                commands,
+                control,
                 poller,
             )))
         }),

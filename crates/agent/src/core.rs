@@ -10,8 +10,14 @@ use crate::eventlog;
 use crate::live::LiveSettings;
 use crate::now_millis;
 use crate::platform;
+use crate::ring_buffer::FlightRingBuffer;
 use crate::thermal_watch::ThermalWatch;
 use agent_config::AgentConfig;
+
+/// Minimum cooldown between automatic Flight Recorder saves triggered by
+/// severe stalls, so a cluster of stalls produces one rich retroactive session
+/// instead of spamming duplicates.
+const AUTO_SAVE_COOLDOWN: Duration = Duration::from_secs(60);
 
 /// Upper bounds on in-memory buffers when flushes fail repeatedly (e.g. disk
 /// full or persistent lock): keeps transient failures from losing data while
@@ -108,6 +114,18 @@ pub enum CoreMsg {
         value: f64,
         detail: Option<String>,
     },
+    /// Retroactively persist the Flight Recorder in-memory ring buffer as a
+    /// completed session (zero disk writes until triggered).
+    SaveBuffer {
+        label: Option<String>,
+        reply: Sender<anyhow::Result<(i64, usize)>>,
+    },
+    /// Stamp a manual `bookmark` event at `now_millis()` into the active
+    /// recording (or into the Flight Recorder buffer when not recording).
+    Mark {
+        note: Option<String>,
+        reply: Sender<anyhow::Result<i64>>,
+    },
     Shutdown,
 }
 
@@ -143,6 +161,10 @@ pub fn run(
     let mut last_flush_failed = false;
     let mut spike_watch = SpikeWatch::default();
     let mut thermal_watch = ThermalWatch::default();
+    let mut ring = FlightRingBuffer::default();
+    let mut ring_spike_watch = SpikeWatch::default();
+    let mut ring_thermal_watch = ThermalWatch::default();
+    let mut last_auto_save: Option<Instant> = None;
 
     loop {
         let wait = flush_interval.saturating_sub(last_flush.elapsed());
@@ -220,6 +242,9 @@ pub fn run(
                 } else {
                     log::info!("reload applied: {}", changes.join(", "));
                 }
+                if !config.flight_recorder_enabled {
+                    ring.clear();
+                }
                 // Reply before pruning: a size-cap prune ends in a VACUUM,
                 // which on a large database can outlast the client's 2 s
                 // read timeout, and the settings are already in effect.
@@ -237,6 +262,14 @@ pub fn run(
                         }
                         last_flush = Instant::now();
                     }
+                } else if config.flight_recorder_enabled {
+                    let mut ring_events = Vec::new();
+                    ring_spike_watch.check(&sample, &config, &mut ring_events);
+                    ring_thermal_watch.check(&sample, &config, &mut ring_events);
+                    ring.push_sample(sample, config.flight_recorder_minutes);
+                    for ev in ring_events {
+                        ring.push_event(ev, config.flight_recorder_minutes);
+                    }
                 }
             }
             Ok(CoreMsg::Event {
@@ -252,7 +285,71 @@ pub fn run(
                         value,
                         detail,
                     });
+                } else if config.flight_recorder_enabled {
+                    let auto_save_trigger = kind == "stall"
+                        && config
+                            .flight_recorder_auto_save_stall_ms
+                            .is_some_and(|thresh| value >= thresh as f64)
+                        && last_auto_save.is_none_or(|t| t.elapsed() >= AUTO_SAVE_COOLDOWN);
+                    ring.push_event(
+                        NewEvent {
+                            ts,
+                            kind: kind.clone(),
+                            value,
+                            detail,
+                        },
+                        config.flight_recorder_minutes,
+                    );
+                    if auto_save_trigger && !ring.is_empty() {
+                        let label = format!("Flight recorder (auto: stall {value:.0} ms)");
+                        match save_ring_buffer(&store, &config, &ring, Some(&label), false) {
+                            Ok((id, count)) => {
+                                last_auto_save = Some(Instant::now());
+                                log::info!(
+                                    "flight recorder auto-saved session {id} ({count} samples) after {value:.0} ms stall"
+                                );
+                            }
+                            Err(e) => log::warn!("flight recorder auto-save failed: {e:#}"),
+                        }
+                    }
                 }
+            }
+            Ok(CoreMsg::SaveBuffer { label, reply }) => {
+                let res = save_ring_buffer(&store, &config, &ring, label.as_deref(), true);
+                if let Ok((id, count)) = &res {
+                    log::info!("flight recorder saved session {id} ({count} samples)");
+                }
+                let _ = reply.send(res);
+            }
+            Ok(CoreMsg::Mark { note, reply }) => {
+                let ts = now_millis();
+                let res = if current_session.is_some() {
+                    events_buffer.push(NewEvent {
+                        ts,
+                        kind: "bookmark".to_string(),
+                        value: 0.0,
+                        detail: note,
+                    });
+                    log::info!("bookmark stamped at ts={ts}");
+                    Ok(ts)
+                } else if config.flight_recorder_enabled && !ring.is_empty() {
+                    ring.push_event(
+                        NewEvent {
+                            ts,
+                            kind: "bookmark".to_string(),
+                            value: 0.0,
+                            detail: note,
+                        },
+                        config.flight_recorder_minutes,
+                    );
+                    log::info!("bookmark stamped into flight recorder at ts={ts}");
+                    Ok(ts)
+                } else {
+                    Err(anyhow::anyhow!(
+                        "no active session or flight recorder data to bookmark"
+                    ))
+                };
+                let _ = reply.send(res);
             }
             Ok(CoreMsg::Shutdown) => {
                 log::info!("shutdown requested");
@@ -340,6 +437,49 @@ fn finish_session(
     );
     prune_by_retention(store, config);
     Ok(())
+}
+
+/// Persists a snapshot of the Flight Recorder in-memory ring buffer into a
+/// completed session in SQLite.
+fn save_ring_buffer(
+    store: &Store,
+    config: &AgentConfig,
+    ring: &FlightRingBuffer,
+    label: Option<&str>,
+    add_bookmark: bool,
+) -> anyhow::Result<(i64, usize)> {
+    let (samples, mut events) = ring.snapshot();
+    if samples.is_empty() {
+        anyhow::bail!("flight recorder buffer is empty (enable Flight Recorder in Settings)");
+    }
+    let started_at = samples.first().unwrap().ts;
+    let ended_at = samples.last().unwrap().ts.max(started_at);
+    let default_label = format!("Flight recorder (last {}m)", config.flight_recorder_minutes);
+    let final_label = label
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&default_label);
+
+    if add_bookmark {
+        events.push(NewEvent {
+            ts: ended_at,
+            kind: "bookmark".to_string(),
+            value: 0.0,
+            detail: Some("Saved flight recorder buffer".to_string()),
+        });
+    }
+    if config.eventlog_correlation {
+        events.extend(eventlog::correlate(started_at, ended_at));
+    }
+
+    let id = store.start_session(started_at, Some(final_label), Some(host_info()))?;
+    store.insert_metrics_batch(id, &samples)?;
+    if !events.is_empty() {
+        store.insert_events_batch(id, &events)?;
+    }
+    store.stop_session(id, ended_at)?;
+    prune_by_retention(store, config);
+    Ok((id, samples.len()))
 }
 
 /// Runs retention (Phase 5): deletes completed sessions older than
@@ -1087,5 +1227,73 @@ mod tests {
         let info = host_info();
         assert!(info.contains("logical cores"), "{info}");
         assert!(info.contains("GB RAM"), "{info}");
+    }
+
+    #[test]
+    fn flight_recorder_buffers_with_zero_disk_writes_and_saves_retroactively() {
+        let db_path = temp_db("flight-recorder");
+        let store = Store::open(&db_path).unwrap();
+        let config = AgentConfig {
+            flight_recorder_enabled: true,
+            flight_recorder_minutes: 5,
+            flight_recorder_auto_save_stall_ms: Some(500),
+            eventlog_correlation: false,
+            ..AgentConfig::default()
+        };
+
+        let (tx, rx) = channel();
+        let flag = Arc::new(AtomicBool::new(false));
+        let core = std::thread::spawn(move || run_core(store, rx, config, flag));
+
+        let t0 = now_millis() - 2_000;
+        tx.send(CoreMsg::Sample(sample(t0))).unwrap();
+        tx.send(CoreMsg::Sample(sample(t0 + 1_000))).unwrap();
+
+        // Stamp a manual bookmark into the ring buffer.
+        let (reply, rx_mark) = channel();
+        tx.send(CoreMsg::Mark {
+            note: Some("micro-stutter".into()),
+            reply,
+        })
+        .unwrap();
+        assert!(rx_mark.recv().unwrap().is_ok());
+
+        // Nothing should be on disk yet while idle in Flight Recorder mode.
+        let reader = Store::open(&db_path).unwrap();
+        assert!(reader.list_sessions().unwrap().is_empty());
+
+        // Retroactively save the ring buffer.
+        let (reply, rx_save) = channel();
+        tx.send(CoreMsg::SaveBuffer {
+            label: Some("Saved stutter".into()),
+            reply,
+        })
+        .unwrap();
+        let (saved_id, count) = rx_save.recv().unwrap().unwrap();
+        assert_eq!(count, 2);
+
+        // A severe stall >= 500 ms triggers an automatic save.
+        tx.send(CoreMsg::Event {
+            ts: t0 + 1_500,
+            kind: "stall".into(),
+            value: 750.0,
+            detail: None,
+        })
+        .unwrap();
+
+        tx.send(CoreMsg::Shutdown).unwrap();
+        core.join().unwrap();
+
+        let sessions = reader.list_sessions().unwrap();
+        assert_eq!(sessions.len(), 2, "manual save + severe-stall auto-save");
+        let manual = reader.get_session(saved_id).unwrap().unwrap();
+        assert_eq!(manual.label.as_deref(), Some("Saved stutter"));
+        let evs = reader.events_for_session(saved_id).unwrap();
+        assert!(evs
+            .iter()
+            .any(|e| e.kind == "bookmark" && e.detail.as_deref() == Some("micro-stutter")));
+
+        drop(reader);
+        remove_db(&db_path);
     }
 }

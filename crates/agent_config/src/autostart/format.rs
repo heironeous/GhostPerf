@@ -1,7 +1,5 @@
-// Only consumed by `windows_impl` (not compiled on this platform), but kept
-// as pure, platform-independent string logic so it's unit tested here
-// regardless of which OS this builds on — same reasoning as
-// `agent::eventlog::format`.
+// Only consumed by `windows_impl` (not compiled on non-Windows), but kept as
+// pure, platform-independent string logic so it's unit tested on every OS.
 #![cfg_attr(not(target_os = "windows"), allow(dead_code))]
 
 use std::path::Path;
@@ -15,9 +13,8 @@ pub(super) fn run_value_for(exe_path: &Path) -> String {
     format!("\"{}\"", exe_path.display())
 }
 
-/// Whether an existing `Run` value already points at this install's exe,
-/// tolerating the with/without-quotes variants — a value written by an
-/// older build (or hand-edited) might not match byte-for-byte.
+/// Whether an existing `Run` value already points at this install's tray exe,
+/// tolerating the with/without-quotes variants.
 pub(super) fn matches_current(existing_value: &str, exe_path: &Path) -> bool {
     let existing = existing_value.trim().trim_matches('"');
     existing.eq_ignore_ascii_case(&exe_path.to_string_lossy())

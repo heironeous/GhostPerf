@@ -1,6 +1,4 @@
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::core::CoreMsg;
@@ -118,7 +116,7 @@ fn classify_wakeup(
 /// this thread.
 pub fn run(
     core_tx: Sender<CoreMsg>,
-    recording_flag: Arc<AtomicBool>,
+    active: impl Fn() -> bool,
     timing: impl Fn() -> (Duration, Duration),
 ) {
     let origin = Instant::now();
@@ -126,24 +124,17 @@ pub fn run(
     loop {
         let (check_interval, threshold) = timing();
         // Read once before sleeping (to pick the sleep duration) and once
-        // after (to see whether recording changed while we were asleep).
-        // Only a sleep that was `recording` on both sides is a meaningful
-        // `check_interval`-paced tick; if either side says otherwise —
-        // idle throughout, or recording flipped either direction mid-sleep
-        // — `last_wake` isn't a valid baseline for it (e.g. "just started
-        // after an idle gap" would otherwise measure the whole gap as one
-        // giant stall, the same bug `Sampler::prime` exists to avoid for
-        // sample rates). Resync and wait for the next full interval.
-        let recording_before = recording_flag.load(Ordering::SeqCst);
-        std::thread::sleep(if recording_before {
+        // after (to see whether recording/flight-recorder changed while asleep).
+        let active_before = active();
+        std::thread::sleep(if active_before {
             check_interval
         } else {
             IDLE_POLL_INTERVAL
         });
         let now = sample_clock(origin);
-        let recording_after = recording_flag.load(Ordering::SeqCst);
+        let active_after = active();
 
-        if !recording_before || !recording_after {
+        if !active_before || !active_after {
             last_wake = now;
             continue;
         }
@@ -168,7 +159,9 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::channel;
+    use std::sync::Arc;
 
     #[test]
     fn classify_wakeup_stamps_stall_at_start_not_end() {
@@ -265,9 +258,11 @@ mod tests {
         // qualifies, so this doesn't depend on actually observing scheduler
         // jitter within the test's time budget.
         let handle = std::thread::spawn(move || {
-            run(tx, flag_clone, || {
-                (Duration::from_millis(5), Duration::ZERO)
-            });
+            run(
+                tx,
+                move || flag_clone.load(Ordering::SeqCst),
+                || (Duration::from_millis(5), Duration::ZERO),
+            );
         });
 
         let event = rx
@@ -291,9 +286,11 @@ mod tests {
         let flag = Arc::new(AtomicBool::new(false));
 
         std::thread::spawn(move || {
-            run(tx, flag, || {
-                (Duration::from_millis(1), Duration::from_millis(50))
-            });
+            run(
+                tx,
+                move || flag.load(Ordering::SeqCst),
+                || (Duration::from_millis(1), Duration::from_millis(50)),
+            );
         });
 
         // Longer than IDLE_POLL_INTERVAL, so this actually exercises an
@@ -316,9 +313,11 @@ mod tests {
         // measurement after flipping the flag would overshoot by close to
         // a full IDLE_POLL_INTERVAL and wrongly fire as a stall.
         std::thread::spawn(move || {
-            run(tx, flag_clone, || {
-                (Duration::from_millis(5), Duration::from_millis(20))
-            });
+            run(
+                tx,
+                move || flag_clone.load(Ordering::SeqCst),
+                || (Duration::from_millis(5), Duration::from_millis(20)),
+            );
         });
 
         // Let it settle into idle polling, then start "recording".

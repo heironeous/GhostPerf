@@ -1,6 +1,15 @@
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
-use agent_config::AgentConfig;
+use agent_config::{
+    autostart, AgentConfig, OverlayConfig, OverlayCorner, OverlayStatus, OVERLAY_EDIT_OFF,
+    OVERLAY_EDIT_ON, OVERLAY_RELOAD,
+};
+
+use crate::theme;
+
+const DEFAULT_MAX_DB_CAP_MB: u64 = 500;
+const LIVE_STATE_POLL: Duration = Duration::from_secs(1);
 
 pub struct SettingsView {
     config_path: PathBuf,
@@ -10,10 +19,23 @@ pub struct SettingsView {
     /// (re-enabling restores it instead of resetting to the default).
     max_db_cap_enabled: bool,
     max_db_cap_mb: u64,
+    auto_save_stall_enabled: bool,
+    auto_save_stall_ms: u64,
     status: Option<String>,
-}
 
-const DEFAULT_MAX_DB_CAP_MB: u64 = 500;
+    /// Live-polled autostart state (may be toggled from the tray or installer).
+    autostart_enabled: bool,
+    offer_autostart: bool,
+    autostart_error: Option<String>,
+
+    /// Overlay settings (`overlay.toml`) + live state from `overlay.port`.
+    overlay_config_path: PathBuf,
+    overlay_config: OverlayConfig,
+    overlay_status: Option<OverlayStatus>,
+    overlay_feedback: Option<String>,
+
+    last_poll: Instant,
+}
 
 impl SettingsView {
     pub fn load() -> Self {
@@ -21,101 +43,469 @@ impl SettingsView {
         let config = AgentConfig::load_or_default(&config_path).unwrap_or_default();
         let max_db_cap_enabled = config.retention_max_db_mb.is_some();
         let max_db_cap_mb = config.retention_max_db_mb.unwrap_or(DEFAULT_MAX_DB_CAP_MB);
+        let auto_save_stall_enabled = config.flight_recorder_auto_save_stall_ms.is_some();
+        let auto_save_stall_ms = config.flight_recorder_auto_save_stall_ms.unwrap_or(500);
+
+        let autostart_enabled = autostart::is_enabled().unwrap_or(false);
+        let offer_autostart = !agent_config::is_portable() || autostart_enabled;
+
+        let overlay_config_path = OverlayConfig::default_config_path();
+        let overlay_config =
+            OverlayConfig::load_or_default(&overlay_config_path).unwrap_or_default();
+        let overlay_status = query_overlay_status();
+
         Self {
             config_path,
             config,
             max_db_cap_enabled,
             max_db_cap_mb,
+            auto_save_stall_enabled,
+            auto_save_stall_ms,
             status: None,
+            autostart_enabled,
+            offer_autostart,
+            autostart_error: None,
+            overlay_config_path,
+            overlay_config,
+            overlay_status,
+            overlay_feedback: None,
+            last_poll: Instant::now(),
         }
+    }
+
+    fn refresh_live_state(&mut self) {
+        self.last_poll = Instant::now();
+        if let Ok(enabled) = autostart::is_enabled() {
+            self.autostart_enabled = enabled;
+            self.offer_autostart = !agent_config::is_portable() || enabled;
+        }
+        self.overlay_status = query_overlay_status();
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui) -> Option<crate::app::Action> {
+        ui.ctx().request_repaint_after(LIVE_STATE_POLL);
+        if self.last_poll.elapsed() >= LIVE_STATE_POLL {
+            self.refresh_live_state();
+        }
+
         ui.heading("Settings");
-        ui.label(format!("Config file: {}", self.config_path.display()));
-        ui.weak("Saving applies the changes to the running agent right away, including to a recording in progress.");
-        ui.separator();
+        ui.weak(
+            "Saving applies changes to the running agent and overlay right away, including to a \
+             recording in progress.",
+        );
+        ui.add_space(8.0);
 
-        egui::Grid::new("settings_grid")
-            .num_columns(2)
-            .spacing([16.0, 8.0])
-            .show(ui, |ui| {
-                ui.label("Sample interval (ms)");
-                ui.add(
-                    egui::DragValue::new(&mut self.config.sample_interval_ms).range(100..=60_000),
-                );
-                ui.end_row();
+        // --- Agent settings ---
+        theme::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(egui::RichText::new("Agent & Recording").strong());
+            ui.label(theme::caption(format!(
+                "Config file: {}",
+                self.config_path.display()
+            )));
+            ui.add_space(6.0);
 
-                ui.label("Top N processes");
-                ui.add(egui::DragValue::new(&mut self.config.top_n_processes).range(1..=50));
-                ui.end_row();
-
-                ui.label("Retention (days)");
-                ui.add(egui::DragValue::new(&mut self.config.retention_days).range(1..=3650));
-                ui.end_row();
-
-                ui.label("Max database size");
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut self.max_db_cap_enabled, "cap at");
-                    ui.add_enabled(
-                        self.max_db_cap_enabled,
-                        egui::DragValue::new(&mut self.max_db_cap_mb)
-                            .range(10..=1_000_000)
-                            .suffix(" MB"),
+            egui::Grid::new("settings_agent_grid")
+                .num_columns(2)
+                .spacing([16.0, 8.0])
+                .show(ui, |ui| {
+                    ui.label("Sample interval (ms)");
+                    ui.add(
+                        egui::DragValue::new(&mut self.config.sample_interval_ms)
+                            .range(100..=60_000),
                     );
+                    ui.end_row();
+
+                    ui.label("Flush batch size (samples)")
+                        .on_hover_text("How many samples to buffer before writing to SQLite");
+                    ui.add(
+                        egui::DragValue::new(&mut self.config.flush_batch_size).range(1..=10_000),
+                    );
+                    ui.end_row();
+
+                    ui.label("Flush interval (ms)")
+                        .on_hover_text("Maximum time a sample stays buffered before flushing to disk");
+                    ui.add(
+                        egui::DragValue::new(&mut self.config.flush_interval_ms)
+                            .range(500..=300_000),
+                    );
+                    ui.end_row();
+
+                    ui.label("Top N processes");
+                    ui.add(egui::DragValue::new(&mut self.config.top_n_processes).range(1..=50));
+                    ui.end_row();
+
+                    ui.label("Retention (days)");
+                    ui.add(egui::DragValue::new(&mut self.config.retention_days).range(1..=3650));
+                    ui.end_row();
+
+                    ui.label("Max database size");
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut self.max_db_cap_enabled, "cap at");
+                        ui.add_enabled(
+                            self.max_db_cap_enabled,
+                            egui::DragValue::new(&mut self.max_db_cap_mb)
+                                .range(10..=1_000_000)
+                                .suffix(" MB"),
+                        );
+                    });
+                    ui.end_row();
+
+                    ui.label("Stall check interval (ms)")
+                        .on_hover_text("How often the stall watcher wakes up during recording");
+                    ui.add(
+                        egui::DragValue::new(&mut self.config.stall_check_interval_ms)
+                            .range(5..=1_000),
+                    );
+                    ui.end_row();
+
+                    ui.label("Stall threshold (ms)")
+                        .on_hover_text("Wakeup overshoot above this is recorded as a stall event");
+                    ui.add(
+                        egui::DragValue::new(&mut self.config.stall_threshold_ms)
+                            .range(10..=10_000),
+                    );
+                    ui.end_row();
+
+                    ui.label("CPU spike threshold (%)");
+                    ui.add(
+                        egui::DragValue::new(&mut self.config.cpu_spike_threshold_pct)
+                            .range(1.0..=100.0),
+                    );
+                    ui.end_row();
+
+                    ui.label("Memory spike threshold (%)");
+                    ui.add(
+                        egui::DragValue::new(&mut self.config.mem_spike_threshold_pct)
+                            .range(1.0..=100.0),
+                    );
+                    ui.end_row();
+
+                    ui.label("GPU temperature threshold (°C)");
+                    ui.add(
+                        egui::DragValue::new(&mut self.config.gpu_temp_threshold_c)
+                            .range(30.0..=120.0),
+                    );
+                    ui.end_row();
+
+                    ui.label("Board temperature threshold (°C)")
+                        .on_hover_text("For ACPI thermal zones: a motherboard or chassis sensor");
+                    ui.add(
+                        egui::DragValue::new(&mut self.config.board_temp_threshold_c)
+                            .range(30.0..=120.0),
+                    );
+                    ui.end_row();
+
+                    ui.label("Windows Event Log correlation");
+                    ui.checkbox(&mut self.config.eventlog_correlation, "enabled");
+                    ui.end_row();
+
+                    ui.label("Flight Recorder (in-memory ring buffer)")
+                        .on_hover_text(
+                            "Continuously keep the last N minutes in RAM with zero disk writes \
+                             until saved via hotkey, tray menu, or a severe stall",
+                        );
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut self.config.flight_recorder_enabled, "enabled");
+                        ui.add_enabled(
+                            self.config.flight_recorder_enabled,
+                            egui::DragValue::new(&mut self.config.flight_recorder_minutes)
+                                .range(1..=60)
+                                .suffix(" min"),
+                        );
+                    });
+                    ui.end_row();
+
+                    ui.label("Auto-save Flight Recorder on stall");
+                    ui.horizontal(|ui| {
+                        ui.add_enabled(
+                            self.config.flight_recorder_enabled,
+                            egui::Checkbox::new(&mut self.auto_save_stall_enabled, "when ≥"),
+                        );
+                        ui.add_enabled(
+                            self.config.flight_recorder_enabled && self.auto_save_stall_enabled,
+                            egui::DragValue::new(&mut self.auto_save_stall_ms)
+                                .range(100..=30_000)
+                                .suffix(" ms"),
+                        );
+                    });
+                    ui.end_row();
+
+                    ui.label("Save buffer hotkey")
+                        .on_hover_text("Global tray hotkey to save the Flight Recorder buffer (takes effect on tray restart)");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.config.save_buffer_hotkey)
+                            .desired_width(140.0),
+                    );
+                    ui.end_row();
+
+                    ui.label("Bookmark hotkey")
+                        .on_hover_text("Global tray hotkey to stamp a bookmark during recording (takes effect on tray restart)");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.config.bookmark_hotkey)
+                            .desired_width(140.0),
+                    );
+                    ui.end_row();
+
+                    ui.label("Database location");
+                    ui.label(self.config.resolved_db_path().display().to_string());
+                    ui.end_row();
                 });
-                ui.end_row();
 
-                ui.label("CPU spike threshold (%)");
-                ui.add(
-                    egui::DragValue::new(&mut self.config.cpu_spike_threshold_pct)
-                        .range(1.0..=100.0),
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("Save Agent Settings").clicked() {
+                    self.config.retention_max_db_mb =
+                        self.max_db_cap_enabled.then_some(self.max_db_cap_mb);
+                    self.config.flight_recorder_auto_save_stall_ms = self
+                        .auto_save_stall_enabled
+                        .then_some(self.auto_save_stall_ms);
+                    self.status = Some(match self.config.save(&self.config_path) {
+                        Ok(()) => reload_status(tell_agent_to_reload()),
+                        Err(e) => format!("Save failed: {e:#}"),
+                    });
+                }
+                if let Some(status) = &self.status {
+                    ui.label(status);
+                }
+            });
+        });
+
+        ui.add_space(10.0);
+
+        // --- Startup ---
+        theme::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(egui::RichText::new("Startup").strong());
+            ui.add_space(4.0);
+            if self.offer_autostart {
+                let mut checked = self.autostart_enabled;
+                if ui
+                    .checkbox(&mut checked, "Start GhostPerf tray with Windows")
+                    .changed()
+                {
+                    let res = if checked {
+                        autostart::enable()
+                    } else {
+                        autostart::disable()
+                    };
+                    match res {
+                        Ok(()) => {
+                            self.autostart_enabled = checked;
+                            self.autostart_error = None;
+                        }
+                        Err(e) => {
+                            self.autostart_error = Some(format!("Failed to update autostart: {e:#}"));
+                        }
+                    }
+                    self.refresh_live_state();
+                }
+                if let Some(err) = &self.autostart_error {
+                    ui.colored_label(theme::BAD, err);
+                }
+            } else {
+                ui.weak("Portable mode detected (data folder next to executable): autostart is disabled so moving the folder never leaves broken registry entries.");
+            }
+        });
+
+        ui.add_space(10.0);
+
+        // --- Overlay settings & live controls ---
+        theme::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("In-Game Overlay").strong());
+                ui.add_space(8.0);
+                match self.overlay_status {
+                    Some(st) if st.editing => {
+                        ui.label(
+                            egui::RichText::new("● Running (Move mode)")
+                                .small()
+                                .color(theme::WARN),
+                        );
+                    }
+                    Some(_) => {
+                        ui.label(egui::RichText::new("● Running").small().color(theme::GOOD));
+                    }
+                    None => {
+                        ui.label(theme::caption("Not running (enable from tray menu)"));
+                    }
+                }
+            });
+            ui.label(theme::caption(format!(
+                "Config file: {}",
+                self.overlay_config_path.display()
+            )));
+            ui.add_space(6.0);
+
+            // Live actions when the overlay is running.
+            ui.horizontal_wrapped(|ui| {
+                let running = self.overlay_status.is_some();
+                let editing = self.overlay_status.is_some_and(|s| s.editing);
+                let move_btn = ui.add_enabled(
+                    running,
+                    egui::Button::new(if editing {
+                        "Lock Overlay Position"
+                    } else {
+                        "Move Overlay"
+                    })
+                    .selected(editing),
                 );
-                ui.end_row();
+                let move_btn = if running {
+                    move_btn.on_hover_text("Toggle draggable edit mode on the running overlay")
+                } else {
+                    move_btn.on_disabled_hover_text("Start the overlay from the tray menu first")
+                };
+                if move_btn.clicked() {
+                    let cmd = if editing {
+                        OVERLAY_EDIT_OFF
+                    } else {
+                        OVERLAY_EDIT_ON
+                    };
+                    self.overlay_feedback = Some(match send_to_overlay(cmd) {
+                        Some(Ok(_)) => {
+                            self.refresh_live_state();
+                            if editing {
+                                "Overlay locked.".to_string()
+                            } else {
+                                "Overlay unlocked — drag it to reposition.".to_string()
+                            }
+                        }
+                        Some(Err(e)) => format!("Failed to reach overlay: {e:#}"),
+                        None => "Overlay is not running.".to_string(),
+                    });
+                }
 
-                ui.label("Memory spike threshold (%)");
-                ui.add(
-                    egui::DragValue::new(&mut self.config.mem_spike_threshold_pct)
-                        .range(1.0..=100.0),
-                );
-                ui.end_row();
-
-                ui.label("GPU temperature threshold (°C)");
-                ui.add(
-                    egui::DragValue::new(&mut self.config.gpu_temp_threshold_c).range(30.0..=120.0),
-                );
-                ui.end_row();
-
-                ui.label("Board temperature threshold (°C)")
-                    .on_hover_text("For ACPI thermal zones: a motherboard or chassis sensor");
-                ui.add(
-                    egui::DragValue::new(&mut self.config.board_temp_threshold_c)
-                        .range(30.0..=120.0),
-                );
-                ui.end_row();
-
-                ui.label("Windows Event Log correlation");
-                ui.checkbox(&mut self.config.eventlog_correlation, "enabled");
-                ui.end_row();
-
-                ui.label("Database location");
-                ui.label(self.config.resolved_db_path().display().to_string());
-                ui.end_row();
+                let has_pos = self.overlay_config.position.is_some();
+                if ui
+                    .add_enabled(has_pos, egui::Button::new("Reset saved position"))
+                    .on_hover_text(
+                        "Clear the dragged position and snap back to the configured corner",
+                    )
+                    .clicked()
+                {
+                    self.overlay_config.position = None;
+                    self.overlay_feedback = Some(self.save_and_reload_overlay());
+                }
+                if let Some([x, y]) = self.overlay_config.position {
+                    ui.label(theme::caption(format!("Pinned at ({x:.0}, {y:.0})")));
+                }
             });
 
-        ui.separator();
-        if ui.button("Save").clicked() {
-            self.config.retention_max_db_mb = self.max_db_cap_enabled.then_some(self.max_db_cap_mb);
-            self.status = Some(match self.config.save(&self.config_path) {
-                Ok(()) => reload_status(tell_agent_to_reload()),
-                Err(e) => format!("Save failed: {e:#}"),
+            ui.add_space(6.0);
+            egui::Grid::new("settings_overlay_grid")
+                .num_columns(2)
+                .spacing([16.0, 8.0])
+                .show(ui, |ui| {
+                    ui.label("Opacity");
+                    ui.add(
+                        egui::Slider::new(&mut self.overlay_config.opacity, 0.2..=1.0)
+                            .fixed_decimals(2)
+                            .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+                    );
+                    ui.end_row();
+
+                    ui.label("Corner");
+                    egui::ComboBox::from_id_salt("overlay_corner_combo")
+                        .selected_text(corner_label(self.overlay_config.corner))
+                        .show_ui(ui, |ui| {
+                            for corner in [
+                                OverlayCorner::TopLeft,
+                                OverlayCorner::TopRight,
+                                OverlayCorner::BottomLeft,
+                                OverlayCorner::BottomRight,
+                            ] {
+                                ui.selectable_value(
+                                    &mut self.overlay_config.corner,
+                                    corner,
+                                    corner_label(corner),
+                                );
+                            }
+                        });
+                    ui.end_row();
+
+                    ui.label("Edge margin (px)");
+                    ui.add(
+                        egui::DragValue::new(&mut self.overlay_config.margin_px).range(0.0..=200.0),
+                    );
+                    ui.end_row();
+
+                    ui.label("Refresh interval (ms)");
+                    ui.add(
+                        egui::DragValue::new(&mut self.overlay_config.refresh_interval_ms)
+                            .range(100..=5_000),
+                    );
+                    ui.end_row();
+
+                    ui.label("History sparklines");
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut self.overlay_config.show_history, "show");
+                        ui.add_enabled(
+                            self.overlay_config.show_history,
+                            egui::DragValue::new(&mut self.overlay_config.history_seconds)
+                                .range(10..=300)
+                                .suffix(" s"),
+                        );
+                    });
+                    ui.end_row();
+
+                    ui.label("Toggle hotkey").on_hover_text(
+                        "Global accelerator (e.g. Ctrl+Alt+O); takes effect on overlay restart",
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.overlay_config.hotkey)
+                            .desired_width(140.0),
+                    );
+                    ui.end_row();
+                });
+
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("Save Overlay Settings").clicked() {
+                    self.overlay_feedback = Some(self.save_and_reload_overlay());
+                }
+                if let Some(msg) = &self.overlay_feedback {
+                    ui.label(msg);
+                }
             });
-        }
-        if let Some(status) = &self.status {
-            ui.label(status);
-        }
+        });
+
         None
     }
+
+    fn save_and_reload_overlay(&self) -> String {
+        match self.overlay_config.save(&self.overlay_config_path) {
+            Ok(()) => match send_to_overlay(OVERLAY_RELOAD) {
+                Some(Ok(r)) if r.starts_with("OK") => {
+                    "Saved and applied to the running overlay.".to_string()
+                }
+                Some(Ok(r)) => format!("Saved, but overlay replied: {r}"),
+                None | Some(Err(_)) => {
+                    "Saved. Changes will apply the next time the overlay starts.".to_string()
+                }
+            },
+            Err(e) => format!("Save failed: {e:#}"),
+        }
+    }
+}
+
+fn corner_label(corner: OverlayCorner) -> &'static str {
+    match corner {
+        OverlayCorner::TopLeft => "Top left",
+        OverlayCorner::TopRight => "Top right",
+        OverlayCorner::BottomLeft => "Bottom left",
+        OverlayCorner::BottomRight => "Bottom right",
+    }
+}
+
+fn query_overlay_status() -> Option<OverlayStatus> {
+    let port = agent_config::read_port_file(&agent_config::overlay_port_file_path())?;
+    OverlayStatus::query(port)
+}
+
+fn send_to_overlay(command: &str) -> Option<anyhow::Result<String>> {
+    let port = agent_config::read_port_file(&agent_config::overlay_port_file_path())?;
+    Some(agent_config::send_command(port, command))
 }
 
 /// Sends `reload` to the running agent. `None` if there's no agent to tell

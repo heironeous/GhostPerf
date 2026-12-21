@@ -21,6 +21,13 @@ pub fn port_file_path() -> PathBuf {
     crate::data_dir().join("agent.port")
 }
 
+/// Where the running overlay advertises its loopback control port (`edit on`,
+/// `edit off`, `reload`, `status`, `shutdown`), so both the tray and the UI's
+/// Settings screen can control it and stay in sync.
+pub fn overlay_port_file_path() -> PathBuf {
+    crate::data_dir().join("overlay.port")
+}
+
 /// Plain overwrite rather than write-temp-then-rename: a rename onto a file
 /// some other reader has open without `FILE_SHARE_DELETE` (PowerShell,
 /// Notepad, …) fails on Windows, which would stop the agent from starting.
@@ -121,6 +128,32 @@ impl AgentStatus {
     }
 }
 
+/// The overlay's reply to `status`, e.g. `OK editing=true` or `OK editing=false`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OverlayStatus {
+    pub editing: bool,
+}
+
+impl OverlayStatus {
+    pub fn parse(reply: &str) -> Option<Self> {
+        let mut fields = reply.split_whitespace();
+        if fields.next() != Some("OK") {
+            return None;
+        }
+        let mut editing = None;
+        for field in fields {
+            if let Some(("editing", value)) = field.split_once('=') {
+                editing = value.parse().ok();
+            }
+        }
+        Some(Self { editing: editing? })
+    }
+
+    pub fn query(port: u16) -> Option<Self> {
+        Self::parse(&send_command(port, crate::OVERLAY_STATUS).ok()?)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -207,6 +240,20 @@ mod tests {
     #[test]
     fn send_command_fails_when_nothing_is_listening() {
         assert!(send_command(1, "status").is_err());
+    }
+
+    #[test]
+    fn overlay_status_parses_editing_flag() {
+        assert_eq!(
+            OverlayStatus::parse("OK editing=true"),
+            Some(OverlayStatus { editing: true })
+        );
+        assert_eq!(
+            OverlayStatus::parse("OK editing=false"),
+            Some(OverlayStatus { editing: false })
+        );
+        assert_eq!(OverlayStatus::parse("ERR bad"), None);
+        assert_eq!(OverlayStatus::parse("OK"), None);
     }
 
     #[test]

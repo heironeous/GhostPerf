@@ -36,6 +36,46 @@ pub struct SessionsView {
     /// samples and events that the refresh already read from disk, which
     /// would then count twice. Cleared on every refresh for the same reason.
     pending: Option<PendingData>,
+    /// Case-insensitive search across label, formatted date, `#id`, and host info.
+    search: String,
+    /// When true, only list sessions with at least one recorded (or pending) event.
+    only_with_events: bool,
+}
+
+fn matches_filter(row: &SessionRow, event_total: i64, query: &str, only_with_events: bool) -> bool {
+    if only_with_events && event_total == 0 {
+        return false;
+    }
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return true;
+    }
+    if row
+        .session
+        .label
+        .as_deref()
+        .is_some_and(|l| l.to_ascii_lowercase().contains(&q))
+    {
+        return true;
+    }
+    if format_datetime(row.session.started_at)
+        .to_ascii_lowercase()
+        .contains(&q)
+    {
+        return true;
+    }
+    if format!("#{}", row.session.id).contains(&q) {
+        return true;
+    }
+    if row
+        .session
+        .host_info
+        .as_deref()
+        .is_some_and(|h| h.to_ascii_lowercase().contains(&q))
+    {
+        return true;
+    }
+    false
 }
 
 impl SessionsView {
@@ -54,6 +94,8 @@ impl SessionsView {
             delete_confirm: None,
             refreshed_at: Instant::now(),
             pending: None,
+            search: String::new(),
+            only_with_events: false,
         }
     }
 
@@ -115,6 +157,61 @@ impl SessionsView {
         let mut action = None;
         let mut dirty = false;
 
+        // Pre-compute filtered indices so we can show match counts and render
+        // only matching rows in the table.
+        let filtered_indices: Vec<usize> = self
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| {
+                let is_rec = recording_id == Some(row.session.id);
+                let merged: Option<SessionSummary> = self
+                    .pending
+                    .as_ref()
+                    .filter(|_| is_rec)
+                    .map(|p| live::with_pending(&row.summary, &p.samples, &p.events));
+                let summary = merged.as_ref().unwrap_or(&row.summary);
+                let total: i64 = summary.event_counts.iter().map(|(_, c)| c).sum();
+                matches_filter(row, total, &self.search, self.only_with_events)
+            })
+            .map(|(i, _)| i)
+            .collect();
+
+        ui.horizontal_wrapped(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.search)
+                    .hint_text("Search by label, date, or #id…")
+                    .desired_width(220.0),
+            );
+            if !self.search.is_empty()
+                && ui.small_button("✖").on_hover_text("Clear search").clicked()
+            {
+                self.search.clear();
+            }
+            if ui
+                .add(egui::Button::new("Has events").selected(self.only_with_events))
+                .on_hover_text(
+                    "Show only sessions with stalls, spikes, throttling, or Event Log entries",
+                )
+                .clicked()
+            {
+                self.only_with_events = !self.only_with_events;
+            }
+            if !self.search.trim().is_empty() || self.only_with_events {
+                ui.label(theme::caption(format!(
+                    "Showing {} of {}",
+                    filtered_indices.len(),
+                    self.rows.len()
+                )));
+            }
+        });
+        ui.add_space(6.0);
+
+        if filtered_indices.is_empty() {
+            ui.weak("No sessions match the current filter.");
+            return None;
+        }
+
         // Five columns, where there were nine: the averages, memory and
         // temperatures are all on the session's own page, and a table that
         // wide ran its Open/Rename/Delete buttons off the right edge of a
@@ -143,7 +240,8 @@ impl SessionsView {
                 }
             })
             .body(|mut body| {
-                for row in &self.rows {
+                for idx in filtered_indices {
+                    let row = &self.rows[idx];
                     let id = row.session.id;
                     let is_recording = recording_id == Some(id);
                     let merged: Option<SessionSummary> = self
@@ -289,5 +387,53 @@ impl SessionsView {
             self.refresh(db);
         }
         action
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use storage::Session;
+
+    fn row(id: i64, started_at: i64, label: Option<&str>, events: i64) -> SessionRow {
+        SessionRow {
+            session: Session {
+                id,
+                started_at,
+                ended_at: Some(started_at + 10_000),
+                label: label.map(str::to_string),
+                host_info: Some("Windows 11 · RTX 3060 Ti".into()),
+            },
+            summary: SessionSummary {
+                sample_count: 10,
+                avg_cpu_pct: Some(25.0),
+                peak_cpu_pct: Some(60.0),
+                peak_mem_used_mb: Some(8000.0),
+                peak_mem_used_pct: Some(50.0),
+                event_counts: if events > 0 {
+                    vec![("stall".into(), events)]
+                } else {
+                    Vec::new()
+                },
+                peak_temps: Vec::new(),
+                last_sample_ts: Some(started_at + 9_000),
+            },
+        }
+    }
+
+    #[test]
+    fn session_filter_matches_label_date_id_and_has_events() {
+        let r1 = row(12, 1_794_916_800_000, Some("Cyberpunk stutter"), 2);
+        let r2 = row(13, 1_794_916_800_000, None, 0);
+
+        assert!(matches_filter(&r1, 2, "", false));
+        assert!(matches_filter(&r1, 2, "CYBER", false));
+        assert!(matches_filter(&r1, 2, "#12", false));
+        assert!(matches_filter(&r1, 2, "2026-11", false));
+        assert!(!matches_filter(&r1, 2, "blender", false));
+
+        assert!(matches_filter(&r1, 2, "", true));
+        assert!(!matches_filter(&r2, 0, "", true));
+        assert!(matches_filter(&r2, 0, "#13", false));
     }
 }

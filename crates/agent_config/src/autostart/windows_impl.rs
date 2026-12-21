@@ -1,9 +1,4 @@
 //! Real Windows autostart via `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
-//! Verified with `cargo check --target x86_64-pc-windows-gnu` (no MSVC
-//! `lib.exe` in this container to check the `msvc` triple, see TODO.md) —
-//! needs the same first-real-run shakeout the agent got in Phase 1/2.
-
-use std::path::PathBuf;
 
 use windows::core::PCWSTR;
 use windows::Win32::System::Registry::{
@@ -12,6 +7,7 @@ use windows::Win32::System::Registry::{
 };
 
 use super::format::{matches_current, run_value_for, VALUE_NAME};
+use super::tray_exe_path;
 
 const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 
@@ -38,7 +34,7 @@ fn open_run_key(access: REG_SAM_FLAGS) -> anyhow::Result<HKEY> {
 }
 
 pub fn enable() -> anyhow::Result<()> {
-    let exe: PathBuf = std::env::current_exe()?;
+    let exe = tray_exe_path()?;
     let value = run_value_for(&exe);
 
     let key = open_run_key(KEY_WRITE)?;
@@ -60,15 +56,13 @@ pub fn enable() -> anyhow::Result<()> {
 pub fn disable() -> anyhow::Result<()> {
     let key = open_run_key(KEY_WRITE)?;
     let name_w = wide(VALUE_NAME);
-    // Deleting a value that doesn't exist isn't an error — "disable" is
-    // idempotent, so a double-click or a fresh install both just work.
     let _ = unsafe { RegDeleteValueW(key, PCWSTR(name_w.as_ptr())) };
     let _ = unsafe { RegCloseKey(key) };
     Ok(())
 }
 
 pub fn is_enabled() -> anyhow::Result<bool> {
-    let exe = std::env::current_exe()?;
+    let exe = tray_exe_path()?;
     let key = open_run_key(KEY_READ)?;
     let name_w = wide(VALUE_NAME);
 
@@ -88,7 +82,7 @@ pub fn is_enabled() -> anyhow::Result<bool> {
     let _ = unsafe { RegCloseKey(key) };
 
     if r.0 != 0 {
-        return Ok(false); // no value at all => not enabled
+        return Ok(false);
     }
     let words =
         unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u16, (size / 2) as usize) };

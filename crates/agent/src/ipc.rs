@@ -238,6 +238,35 @@ fn dispatch(line: &str, core_tx: &Sender<CoreMsg>, telemetry: &Telemetry) -> Str
                 Err(_) => "ERR no reply from agent core".to_string(),
             }
         }
+        "save_buffer" => {
+            let (reply, rx) = channel();
+            if core_tx
+                .send(CoreMsg::SaveBuffer { label: arg, reply })
+                .is_err()
+            {
+                return "ERR agent core unavailable".to_string();
+            }
+            match rx.recv() {
+                Ok(Ok((id, count))) => format!("OK session_id={id} samples={count}"),
+                Ok(Err(e)) => format!("ERR {e}"),
+                Err(_) => "ERR no reply from agent core".to_string(),
+            }
+        }
+        "mark" => {
+            let (reply, rx) = channel();
+            let note = arg.and_then(|s| {
+                let t = s.trim();
+                (!t.is_empty()).then(|| t.to_string())
+            });
+            if core_tx.send(CoreMsg::Mark { note, reply }).is_err() {
+                return "ERR agent core unavailable".to_string();
+            }
+            match rx.recv() {
+                Ok(Ok(ts)) => format!("OK marked ts={ts}"),
+                Ok(Err(e)) => format!("ERR {e}"),
+                Err(_) => "ERR no reply from agent core".to_string(),
+            }
+        }
         "shutdown" => {
             let _ = core_tx.send(CoreMsg::Shutdown);
             "OK shutting_down".to_string()

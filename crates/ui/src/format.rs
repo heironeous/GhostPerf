@@ -8,6 +8,12 @@ pub fn format_datetime(ms: i64) -> String {
     local_time(ms, "%Y-%m-%d %H:%M:%S")
 }
 
+/// `14:32:05` in the local timezone: used on chart x-axes so timestamps line
+/// up directly with external application logs.
+pub fn format_wall_time(ms: i64) -> String {
+    local_time(ms, "%H:%M:%S")
+}
+
 /// `2026-11-17 14:32`: the session list's Started column, which is kept
 /// narrow so the list fits a narrow window. The session's page has the
 /// seconds.
@@ -247,6 +253,11 @@ mod tests {
             format_started(ms),
             expected[..expected.len() - 3],
             "the same without the seconds"
+        );
+        assert_eq!(
+            format_wall_time(ms),
+            expected[11..],
+            "wall-clock HH:MM:SS matches the time portion of format_datetime"
         );
     }
 }

@@ -6,7 +6,7 @@
 //! `reload`. The other two threads each got their settings once, as plain
 //! values, when they were spawned; they now read them from here instead.
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,6 +17,7 @@ pub struct LiveSettings {
     top_n_processes: AtomicUsize,
     stall_check_interval_ms: AtomicU64,
     stall_threshold_ms: AtomicU64,
+    flight_recorder_enabled: AtomicBool,
 }
 
 impl LiveSettings {
@@ -26,6 +27,7 @@ impl LiveSettings {
             top_n_processes: AtomicUsize::new(0),
             stall_check_interval_ms: AtomicU64::new(0),
             stall_threshold_ms: AtomicU64::new(0),
+            flight_recorder_enabled: AtomicBool::new(false),
         };
         live.apply(config);
         Arc::new(live)
@@ -43,6 +45,8 @@ impl LiveSettings {
             .store(config.stall_check_interval_ms, Ordering::Relaxed);
         self.stall_threshold_ms
             .store(config.stall_threshold_ms, Ordering::Relaxed);
+        self.flight_recorder_enabled
+            .store(config.flight_recorder_enabled, Ordering::Relaxed);
     }
 
     pub fn sample_interval(&self) -> Duration {
@@ -51,6 +55,10 @@ impl LiveSettings {
 
     pub fn top_n_processes(&self) -> usize {
         self.top_n_processes.load(Ordering::Relaxed)
+    }
+
+    pub fn flight_recorder_enabled(&self) -> bool {
+        self.flight_recorder_enabled.load(Ordering::Relaxed)
     }
 
     /// `(check_interval, threshold)` for the stall detector.

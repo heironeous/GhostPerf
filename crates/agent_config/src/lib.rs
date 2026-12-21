@@ -3,15 +3,20 @@
 //! processes (the tray, later the UI) agree on where these live and how
 //! they're formatted without duplicating that logic.
 
+pub mod autostart;
 mod control_port;
 mod instance_lock;
 mod overlay_config;
 
 pub use control_port::{
-    port_file_path, read_port_file, remove_port_file, send_command, write_port_file, AgentStatus,
+    overlay_port_file_path, port_file_path, read_port_file, remove_port_file, send_command,
+    write_port_file, AgentStatus, OverlayStatus,
 };
 pub use instance_lock::acquire_instance_lock;
-pub use overlay_config::{OverlayConfig, OverlayCorner, OVERLAY_EDIT_OFF, OVERLAY_EDIT_ON};
+pub use overlay_config::{
+    OverlayConfig, OverlayCorner, OVERLAY_EDIT_OFF, OVERLAY_EDIT_ON, OVERLAY_RELOAD,
+    OVERLAY_SHUTDOWN, OVERLAY_STATUS,
+};
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -121,6 +126,23 @@ pub struct AgentConfig {
     /// Warning and above) into a session's events when it stops. No-op on
     /// non-Windows builds.
     pub eventlog_correlation: bool,
+    /// Always-on in-memory ring buffer ("Flight Recorder"): keeps the last
+    /// `flight_recorder_minutes` of metrics and events in RAM with zero disk
+    /// writes until saved manually (`save_buffer` / hotkey) or on a severe stall.
+    pub flight_recorder_enabled: bool,
+    /// How many minutes of recent samples the Flight Recorder retains in RAM.
+    pub flight_recorder_minutes: u32,
+    /// When Flight Recorder is active and a stall reaches at least this many
+    /// milliseconds, automatically persist the ring buffer as a session.
+    /// `None` disables automatic saves.
+    #[serde(default)]
+    pub flight_recorder_auto_save_stall_ms: Option<u64>,
+    /// Global hotkey (handled by the tray) to retroactively save the Flight
+    /// Recorder ring buffer (`save_buffer`).
+    pub save_buffer_hotkey: String,
+    /// Global hotkey (handled by the tray) to stamp a manual `bookmark` event
+    /// during an active recording (or into the Flight Recorder buffer).
+    pub bookmark_hotkey: String,
 }
 
 impl Default for AgentConfig {
@@ -140,6 +162,11 @@ impl Default for AgentConfig {
             gpu_temp_threshold_c: 85.0,
             board_temp_threshold_c: 80.0,
             eventlog_correlation: true,
+            flight_recorder_enabled: false,
+            flight_recorder_minutes: 5,
+            flight_recorder_auto_save_stall_ms: Some(500),
+            save_buffer_hotkey: "Ctrl+Alt+S".to_string(),
+            bookmark_hotkey: "Ctrl+Alt+B".to_string(),
         }
     }
 }

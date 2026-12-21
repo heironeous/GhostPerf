@@ -1,20 +1,15 @@
 use std::path::PathBuf;
-use std::sync::mpsc::Receiver;
-use std::time::{Duration, Instant};
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use agent_config::{OverlayConfig, OverlayCorner};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 
-use crate::commands::Command;
+use crate::commands::{Command, ControlServer};
+use crate::history::OverlayHistory;
 use crate::native_window::NativeWindow;
 use crate::poller::{Poller, Reading};
 use crate::readout;
-
-/// Fixed logical size (DPI-independent egui points, see `OverlayConfig`'s
-/// doc on `margin_px`): the panel `readout` draws. Not resizable: there's
-/// nothing to resize it with (no decorations, no mouse; see [`viewport`]),
-/// and a fixed size keeps corner placement simple.
-pub const WINDOW_SIZE: (f32, f32) = readout::SIZE;
 
 /// The window TODO.md Phase 6 asks for: click-through (so it never steals
 /// input from the game), borderless, always-on-top, no taskbar entry.
@@ -22,8 +17,9 @@ pub const WINDOW_SIZE: (f32, f32) = readout::SIZE;
 /// [`crate::native_window`] additionally stops it from ever taking focus
 /// (activation), which nothing here covers — see that module.
 pub fn viewport(config: &OverlayConfig) -> egui::ViewportBuilder {
+    let initial_size = readout::panel_size(3, config.show_history);
     egui::ViewportBuilder::default()
-        .with_inner_size(WINDOW_SIZE)
+        .with_inner_size(initial_size)
         .with_resizable(false)
         .with_decorations(false)
         .with_transparent(true)
@@ -85,7 +81,7 @@ pub struct OverlayApp {
     hotkey_id: Option<u32>,
     window: NativeWindow,
     config_path: PathBuf,
-    commands: Receiver<Command>,
+    control: Option<ControlServer>,
     /// Edit mode: takes the mouse and can be dragged ("Move Overlay").
     editing: bool,
     /// Whether the window has been dragged in this edit mode. Without a
@@ -94,6 +90,18 @@ pub struct OverlayApp {
     dragged: bool,
     /// In edit mode: the position seen last frame, and since when.
     settle: Option<(egui::Pos2, Instant)>,
+    /// Ring buffer of recent live readings for sparklines.
+    history: OverlayHistory,
+    /// Last applied logical window size so resizes only happen when row count
+    /// or `show_history` changes.
+    window_size: (f32, f32),
+}
+
+fn now_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 impl OverlayApp {
@@ -103,7 +111,7 @@ impl OverlayApp {
         hotkey_manager: Option<GlobalHotKeyManager>,
         hotkey_id: Option<u32>,
         window: NativeWindow,
-        commands: Receiver<Command>,
+        control: Option<ControlServer>,
         poller: Poller,
     ) -> Self {
         let placement = if config.position.is_some() {
@@ -113,6 +121,7 @@ impl OverlayApp {
                 jump_sent: config.monitor_index == 0, // primary: no jump needed, so "already sent"
             }
         };
+        let window_size = readout::panel_size(3, config.show_history);
         Self {
             placement,
             poller,
@@ -121,24 +130,70 @@ impl OverlayApp {
             hotkey_id,
             window,
             config_path,
-            commands,
+            control,
             editing: false,
             dragged: false,
             settle: None,
+            history: OverlayHistory::default(),
+            window_size,
             config,
         }
     }
 
     /// In `logic`, like the hotkey, so a command reaches a hidden window too.
     fn poll_commands(&mut self, ctx: &egui::Context) {
-        while let Ok(command) = self.commands.try_recv() {
+        let pending: Vec<Command> = self
+            .control
+            .as_ref()
+            .map(|c| c.rx.try_iter().collect())
+            .unwrap_or_default();
+        for command in pending {
             match command {
                 Command::Edit(on) => self.set_editing(ctx, on),
+                Command::Reload => self.reload_config(ctx),
+                Command::Shutdown => {
+                    log::info!("shutdown requested over overlay control port");
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
             }
         }
     }
 
+    fn reload_config(&mut self, ctx: &egui::Context) {
+        match OverlayConfig::load_or_default(&self.config_path) {
+            Ok(new_cfg) => {
+                let placement_changed = new_cfg.position != self.config.position
+                    || new_cfg.corner != self.config.corner
+                    || new_cfg.monitor_index != self.config.monitor_index
+                    || (new_cfg.margin_px - self.config.margin_px).abs() > 0.01;
+                self.config = new_cfg;
+                if placement_changed {
+                    self.placement = if self.config.position.is_some() {
+                        Placement::Saved
+                    } else {
+                        Placement::Pending {
+                            jump_sent: self.config.monitor_index == 0,
+                        }
+                    };
+                }
+                log::info!(
+                    "reloaded overlay config (opacity={:.2}, corner={:?}, position={:?}, history={}@{}s)",
+                    self.config.opacity,
+                    self.config.corner,
+                    self.config.position,
+                    self.config.show_history,
+                    self.config.history_seconds
+                );
+                ctx.request_repaint();
+            }
+            Err(e) => log::warn!("failed to reload {}: {e:#}", self.config_path.display()),
+        }
+    }
+
     fn set_editing(&mut self, ctx: &egui::Context, on: bool) {
+        if let Some(c) = &self.control {
+            c.editing_flag.store(on, Ordering::Relaxed);
+        }
         if on == self.editing {
             return;
         }
@@ -268,23 +323,51 @@ impl eframe::App for OverlayApp {
         // as well (the poller asks for it), so it isn't held back to here.
         ctx.request_repaint_after(self.refresh_interval());
         let reading = self.poller.reading();
+        if let Reading::Live(r) = &reading {
+            self.history
+                .push(r, now_millis(), self.config.history_seconds);
+        }
+
+        let live_ref = match &reading {
+            Reading::Live(r) => Some(r),
+            _ => None,
+        };
+        let row_count = readout::active_metrics(live_ref, &self.history).len();
+        let desired_size = readout::panel_size(row_count, self.config.show_history);
+        if (desired_size.0 - self.window_size.0).abs() > 0.5
+            || (desired_size.1 - self.window_size.1).abs() > 0.5
+        {
+            self.window_size = desired_size;
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+                desired_size.0,
+                desired_size.1,
+            )));
+            if self.config.position.is_none() {
+                self.placement = Placement::Pending {
+                    jump_sent: self.config.monitor_index == 0,
+                };
+            }
+        }
 
         // egui labels are selectable by default, which shows a text cursor
         // over them in edit mode, as if a press would select text, when a
         // press anywhere drags the window. Nothing here is worth copying.
         ui.style_mut().interaction.selectable_labels = false;
 
-        // The whole window is the panel (see `readout`); its corners are
-        // transparent. In edit mode the panel says how to move it, in place
-        // of the readout, so the window keeps its size and the position
-        // saved is the one it'll have locked.
+        let max_gap_ms = ((self.config.refresh_interval_ms * 3) as i64).max(2500);
         let content = if self.editing {
             readout::Content::Editing
         } else {
             match &reading {
                 Reading::NotRunning => readout::Content::Message("Agent not running"),
                 Reading::Waiting => readout::Content::Message("Waiting for data…"),
-                Reading::Live(r) => readout::Content::Live(r),
+                Reading::Live(r) => readout::Content::Live {
+                    reading: r,
+                    history: &self.history,
+                    show_history: self.config.show_history,
+                    history_seconds: self.config.history_seconds,
+                    max_gap_ms,
+                },
             }
         };
         readout::paint(
@@ -365,7 +448,7 @@ impl OverlayApp {
         let pos = corner_position(
             self.config.corner,
             self.config.margin_px,
-            WINDOW_SIZE,
+            self.window_size,
             monitor_size,
         );
         ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
@@ -382,14 +465,18 @@ fn corner_position(
     monitor_size: egui::Vec2,
 ) -> egui::Pos2 {
     let (w, h) = window_size;
-    match corner {
-        OverlayCorner::TopLeft => egui::pos2(margin, margin),
-        OverlayCorner::TopRight => egui::pos2(monitor_size.x - w - margin, margin),
-        OverlayCorner::BottomLeft => egui::pos2(margin, monitor_size.y - h - margin),
-        OverlayCorner::BottomRight => {
-            egui::pos2(monitor_size.x - w - margin, monitor_size.y - h - margin)
-        }
-    }
+    let x = match corner {
+        OverlayCorner::TopLeft | OverlayCorner::BottomLeft => margin,
+        OverlayCorner::TopRight | OverlayCorner::BottomRight => monitor_size.x - w - margin,
+    };
+    let y = match corner {
+        OverlayCorner::TopLeft | OverlayCorner::TopRight => margin,
+        OverlayCorner::BottomLeft | OverlayCorner::BottomRight => monitor_size.y - h - margin,
+    };
+    egui::pos2(
+        x.clamp(0.0, (monitor_size.x - w).max(0.0)),
+        y.clamp(0.0, (monitor_size.y - h).max(0.0)),
+    )
 }
 
 #[cfg(test)]
@@ -400,29 +487,40 @@ mod tests {
 
     #[test]
     fn each_corner_hugs_its_own_edges_with_the_margin() {
-        let (w, h) = WINDOW_SIZE;
+        let size = readout::panel_size(3, true);
+        let (w, h) = size;
         assert_eq!(
-            corner_position(OverlayCorner::TopLeft, 10.0, WINDOW_SIZE, MONITOR),
+            corner_position(OverlayCorner::TopLeft, 10.0, size, MONITOR),
             egui::pos2(10.0, 10.0)
         );
         assert_eq!(
-            corner_position(OverlayCorner::TopRight, 10.0, WINDOW_SIZE, MONITOR),
+            corner_position(OverlayCorner::TopRight, 10.0, size, MONITOR),
             egui::pos2(1920.0 - w - 10.0, 10.0)
         );
         assert_eq!(
-            corner_position(OverlayCorner::BottomLeft, 10.0, WINDOW_SIZE, MONITOR),
+            corner_position(OverlayCorner::BottomLeft, 10.0, size, MONITOR),
             egui::pos2(10.0, 1080.0 - h - 10.0)
         );
         assert_eq!(
-            corner_position(OverlayCorner::BottomRight, 10.0, WINDOW_SIZE, MONITOR),
+            corner_position(OverlayCorner::BottomRight, 10.0, size, MONITOR),
             egui::pos2(1920.0 - w - 10.0, 1080.0 - h - 10.0)
         );
     }
 
     #[test]
-    fn zero_margin_touches_the_edge_exactly() {
+    fn zero_margin_touches_the_edge_exactly_and_clamps_on_tiny_monitors() {
+        let size = readout::panel_size(3, false);
         assert_eq!(
-            corner_position(OverlayCorner::TopLeft, 0.0, WINDOW_SIZE, MONITOR),
+            corner_position(OverlayCorner::TopLeft, 0.0, size, MONITOR),
+            egui::pos2(0.0, 0.0)
+        );
+        assert_eq!(
+            corner_position(
+                OverlayCorner::BottomRight,
+                50.0,
+                size,
+                egui::vec2(200.0, 100.0)
+            ),
             egui::pos2(0.0, 0.0)
         );
     }
