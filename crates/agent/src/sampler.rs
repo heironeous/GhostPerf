@@ -2,7 +2,9 @@ use std::collections::HashSet;
 use std::time::Instant;
 
 use storage::{MetricSample, ProcessSample};
-use sysinfo::{Networks, ProcessRefreshKind, System};
+use sysinfo::{
+    CpuRefreshKind, MemoryRefreshKind, Networks, ProcessRefreshKind, RefreshKind, System,
+};
 
 use crate::platform::PlatformCounters;
 
@@ -16,10 +18,25 @@ pub struct Sampler {
     last_tick: Instant,
 }
 
+/// Only the process fields `Sampler::sample` actually reads (CPU, memory,
+/// disk I/O — names are populated unconditionally). Skipping env vars,
+/// command lines, exe paths, working dirs, and users avoids a pile of
+/// per-process syscalls on every tick.
+fn process_refresh_kind() -> ProcessRefreshKind {
+    ProcessRefreshKind::new()
+        .with_cpu()
+        .with_memory()
+        .with_disk_usage()
+}
+
 impl Sampler {
     pub fn new(top_n: usize) -> Self {
-        let mut sys = System::new_all();
-        sys.refresh_all();
+        let sys = System::new_with_specifics(
+            RefreshKind::new()
+                .with_cpu(CpuRefreshKind::new().with_cpu_usage())
+                .with_memory(MemoryRefreshKind::everything())
+                .with_processes(process_refresh_kind()),
+        );
         let networks = Networks::new_with_refreshed_list();
         Self {
             sys,
@@ -55,10 +72,8 @@ impl Sampler {
 
         self.sys.refresh_cpu_usage();
         self.sys.refresh_memory();
-        self.sys.refresh_processes_specifics(
-            sysinfo::ProcessesToUpdate::All,
-            ProcessRefreshKind::everything(),
-        );
+        self.sys
+            .refresh_processes_specifics(sysinfo::ProcessesToUpdate::All, process_refresh_kind());
         self.networks.refresh();
 
         let cpu_pct = self.sys.global_cpu_usage();
@@ -210,5 +225,36 @@ mod tests {
         let picked = select_top_processes(all, 1);
         assert_eq!(picked.len(), 1);
         assert_eq!(picked[0].pid, 1);
+    }
+
+    #[test]
+    fn process_refresh_kind_requests_only_cpu_memory_and_disk() {
+        let kind = process_refresh_kind();
+        assert!(kind.cpu());
+        assert!(kind.memory());
+        assert!(kind.disk_usage());
+        assert_eq!(kind.cmd(), sysinfo::UpdateKind::Never);
+        assert_eq!(kind.environ(), sysinfo::UpdateKind::Never);
+        assert_eq!(kind.exe(), sysinfo::UpdateKind::Never);
+        assert_eq!(kind.cwd(), sysinfo::UpdateKind::Never);
+        assert_eq!(kind.root(), sysinfo::UpdateKind::Never);
+        assert_eq!(kind.user(), sysinfo::UpdateKind::Never);
+    }
+
+    #[test]
+    fn sampler_populates_process_names_and_metrics_with_narrow_refresh() {
+        let mut sampler = Sampler::new(5);
+        sampler.prime();
+        let sample = sampler.sample(1_000);
+        assert!(!sample.cpu_per_core_pct.is_empty());
+        assert!(sample.mem_used_mb + sample.mem_available_mb > 0.0);
+        assert!(
+            !sample.top_processes.is_empty(),
+            "narrow process refresh must still enumerate running processes"
+        );
+        assert!(
+            sample.top_processes.iter().all(|p| !p.name.is_empty()),
+            "process names must still be populated without ProcessRefreshKind::everything()"
+        );
     }
 }

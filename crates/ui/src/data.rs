@@ -32,14 +32,12 @@ impl Db {
     }
 
     pub fn list_session_rows(&self) -> anyhow::Result<Vec<SessionRow>> {
-        self.store
-            .list_sessions()?
+        Ok(self
+            .store
+            .list_sessions_with_summaries()?
             .into_iter()
-            .map(|session| {
-                let summary = self.store.session_summary(session.id)?;
-                Ok(SessionRow { session, summary })
-            })
-            .collect()
+            .map(|(session, summary)| SessionRow { session, summary })
+            .collect())
     }
 
     pub fn session(&self, id: i64) -> anyhow::Result<Option<Session>> {

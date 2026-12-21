@@ -11,7 +11,7 @@ use crate::views::{session_detail, session_list, settings};
 
 pub enum View {
     Sessions(session_list::SessionsView),
-    Detail(session_detail::DetailView),
+    Detail(Box<session_detail::DetailView>),
     Settings(settings::SettingsView),
 }
 
@@ -84,7 +84,7 @@ impl GhostPerfApp {
             Action::OpenDetail(id) => {
                 if let Some(db) = &self.db {
                     match session_detail::DetailView::load(db, id) {
-                        Ok(detail) => self.view = View::Detail(detail),
+                        Ok(detail) => self.view = View::Detail(Box::new(detail)),
                         Err(e) => log::error!("failed to open session {id}: {e:#}"),
                     }
                 }

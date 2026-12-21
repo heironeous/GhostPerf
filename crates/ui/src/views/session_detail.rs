@@ -6,7 +6,7 @@ use storage::{Event, MetricSample, NewEvent, PendingData, Session};
 
 use crate::agent_link::AgentLink;
 use crate::app::Action;
-use crate::chart_data::{first_visible, visible, ChartData};
+use crate::chart_data::{buckets_for_width, downsample_visible, ChartData, SeriesSlice};
 use crate::data::Db;
 use crate::export;
 use crate::format::{
@@ -212,10 +212,10 @@ impl ChartKind {
                 "Not recorded: no temperature sensor was readable, or this session predates \
                  temperatures.",
             ),
-            ChartKind::ContextSwitches if data.ctx_switches.iter().all(|p| p.y == 0.0) => {
+            ChartKind::ContextSwitches if !data.has_ctx_switches => {
                 Some("Not recorded: no context-switch readings in this session.")
             }
-            ChartKind::PageFaults if data.page_faults.iter().all(|p| p.y == 0.0) => {
+            ChartKind::PageFaults if !data.has_page_faults => {
                 Some("Not recorded: no page-fault readings in this session.")
             }
             _ => None,
@@ -375,12 +375,13 @@ fn hover_label(
 }
 
 /// The memory chart plots percent of total, so the absolute figures live in
-/// its hover text: `Memory: 35% (22848 MB of 65329 MB)`. `mem_mb[i]` is
-/// `(used, total)` for the `i`th plotted point, which is what `index`
-/// refers to.
+/// its hover text: `Memory: 35% (22848 MB of 65329 MB)`. `mem_series` maps
+/// the plotted point `index` back to its index in `all_mem_mb` even when the
+/// series is sliced or downsampled.
 fn mem_hover_label(
     pos: &HoverPosition<'_>,
-    mem_mb: &[(f32, f32)],
+    mem_series: &SeriesSlice<'_>,
+    all_mem_mb: &[(f32, f32)],
     event_kinds: &[String],
 ) -> Option<String> {
     if let HoverPosition::NearDataPoint {
@@ -390,7 +391,10 @@ fn mem_hover_label(
     } = pos
     {
         if *plot_name == MEM_SERIES {
-            if let Some(&(used, total)) = mem_mb.get(*index) {
+            if let Some(&(used, total)) = mem_series
+                .orig_index(*index)
+                .and_then(|orig| all_mem_mb.get(orig))
+            {
                 return Some(format!(
                     "{MEM_SERIES}: {} ({} of {})\n{:.1} s",
                     format_pct(position.y),
@@ -405,11 +409,12 @@ fn mem_hover_label(
 }
 
 /// The CPU performance chart's hover adds the clock behind the percentage:
-/// `Performance: 107% (3.85 GHz)`. `freq_mhz[i]` belongs to the `i`th
-/// plotted point, as in [`mem_hover_label`].
+/// `Performance: 107% (3.85 GHz)`. `perf_series` maps the plotted `index` back
+/// to `all_freq_mhz`, as in [`mem_hover_label`].
 fn perf_hover_label(
     pos: &HoverPosition<'_>,
-    freq_mhz: &[f32],
+    perf_series: &SeriesSlice<'_>,
+    all_freq_mhz: &[f32],
     event_kinds: &[String],
 ) -> Option<String> {
     if let HoverPosition::NearDataPoint {
@@ -419,7 +424,10 @@ fn perf_hover_label(
     } = pos
     {
         if *plot_name == PERF_SERIES {
-            if let Some(&mhz) = freq_mhz.get(*index) {
+            if let Some(&mhz) = perf_series
+                .orig_index(*index)
+                .and_then(|orig| all_freq_mhz.get(orig))
+            {
                 return Some(format!(
                     "{PERF_SERIES}: {} ({})\n{:.1} s",
                     format_pct(position.y),
@@ -522,7 +530,11 @@ fn level_color(value: f64, warn: f64, bad: f64) -> Color32 {
 
 /// A chart's main line: the accent color, with the area under it lightly
 /// filled when it's the chart's only line.
-fn main_line<'a>(name: &str, points: &'a [PlotPoint], filled: bool) -> Line<'a> {
+fn main_line<'a>(
+    name: &str,
+    points: impl Into<egui_plot::PlotPoints<'a>>,
+    filled: bool,
+) -> Line<'a> {
     let line = Line::new(name, points).color(theme::ACCENT).width(1.6);
     if filled {
         line.fill(0.0).fill_alpha(0.12)
@@ -531,7 +543,7 @@ fn main_line<'a>(name: &str, points: &'a [PlotPoint], filled: bool) -> Line<'a> 
     }
 }
 
-fn second_line<'a>(name: &str, points: &'a [PlotPoint]) -> Line<'a> {
+fn second_line<'a>(name: &str, points: impl Into<egui_plot::PlotPoints<'a>>) -> Line<'a> {
     Line::new(name, points).color(theme::SECOND).width(1.4)
 }
 
@@ -775,6 +787,8 @@ pub struct DetailView {
     events: Vec<Event>,
     /// The charts' points, extended along with `metrics`.
     chart_data: ChartData,
+    /// Headline summary figures, cached and recomputed only when new samples arrive.
+    summary: Summary,
     /// Cached, see `process_table`.
     process_table: Option<ProcessTable>,
     /// Every process, or the first `PROCESS_ROWS_SHOWN`.
@@ -834,11 +848,13 @@ impl DetailView {
             last_poll: Instant::now(),
         });
         let chart_data = ChartData::new(session.started_at, &metrics);
+        let summary = Summary::of(&chart_data);
         Ok(Self {
             session,
             metrics,
             events,
             chart_data,
+            summary,
             process_table: None,
             show_all_processes: false,
             process_sort: ProcessSort::PeakCpu,
@@ -929,8 +945,11 @@ impl DetailView {
             None => (Vec::new(), None),
         };
         let new_samples = live::merge_new_samples(last_ts, from_db, tail_samples);
-        self.chart_data.append(&new_samples);
-        self.metrics.extend(new_samples);
+        if !new_samples.is_empty() {
+            self.chart_data.append(&new_samples);
+            self.metrics.extend(new_samples);
+            self.summary = Summary::of(&self.chart_data);
+        }
         if let Some(max_id) = new_events.iter().map(|e| e.id).max() {
             feed.last_event_id = max_id;
             self.events.extend(new_events);
@@ -1236,7 +1255,7 @@ impl DetailView {
 
     /// The row of headline figures.
     fn summary(&self, ui: &mut egui::Ui) {
-        let s = Summary::of(&self.chart_data);
+        let s = &self.summary;
         let dash = || "—".to_string();
         let pct = |v: Option<f64>| v.map_or_else(dash, format_pct);
         let pct_color = |v: Option<f64>| v.map_or(theme::TEXT, |v| level_color(v, 70.0, 90.0));
@@ -1420,13 +1439,13 @@ impl DetailView {
     }
 
     fn charts(&mut self, ui: &mut egui::Ui) {
-        // Follow mode (Phase 7): every chart is pinned to the trailing
-        // window, and given only the points in it (see `first_visible`) so
-        // the y axis fits what's shown.
+        // Follow mode (Phase 7): every chart is pinned to the trailing window.
+        // Dense multi-hour series are clipped to the visible x-range and
+        // min/max-bucket downsampled to the plot width so panning/zooming
+        // stays smooth while preserving spikes.
         let follow_x = self.follow_range();
         let set_x = follow_x.or(self.restore_x.take());
         let reset = std::mem::take(&mut self.reset_bounds);
-        let from_x = follow_x.map(|(lo, _)| lo);
 
         let shown: ShownCharts = ui
             .data(|d| d.get_temp(shown_charts_id()))
@@ -1461,13 +1480,24 @@ impl DetailView {
             ui.weak("Pick a chart above.");
         }
 
-        // Hover text for memory and CPU speed comes from arrays aligned with
-        // their points, so those are cut at the same index.
-        let mem_from = first_visible(&data.mem, from_x);
-        let (mem_points, mem_mb) = (&data.mem[mem_from..], &data.mem_mb[mem_from..]);
-        let perf_from = first_visible(&data.perf, from_x);
-        let (perf_points, perf_freq_mhz) =
-            (&data.perf[perf_from..], &data.perf_freq_mhz[perf_from..]);
+        let plot_width = (ui.available_width() - Y_AXIS_WIDTH).max(100.0);
+        let buckets = buckets_for_width(plot_width);
+        let visible_x = if reset {
+            None
+        } else if let Some(range) = set_x {
+            Some(range)
+        } else {
+            kinds.first().and_then(|&first_kind| {
+                let mem =
+                    egui_plot::PlotMemory::load(ui.ctx(), chart_plot_id(session_id, first_kind))?;
+                if mem.auto_bounds.x {
+                    None
+                } else {
+                    let b = mem.bounds();
+                    Some((b.min()[0], b.max()[0]))
+                }
+            })
+        };
         let constant_sensors = data.temps.constant_sensors();
 
         // Track x-bounds across all stacked charts in this pass. `egui_plot`'s
@@ -1590,15 +1620,20 @@ impl DetailView {
                                 if show_cores {
                                     for core in &data.cores {
                                         plot_ui.line(
-                                            Line::new(PER_CORE_SERIES, visible(core, from_x))
-                                                .color(PER_CORE_COLOR)
-                                                .width(1.0),
+                                            Line::new(
+                                                PER_CORE_SERIES,
+                                                downsample_visible(core, visible_x, buckets)
+                                                    .into_plot_points(),
+                                            )
+                                            .color(PER_CORE_COLOR)
+                                            .width(1.0),
                                         );
                                     }
                                 }
                                 plot_ui.line(main_line(
                                     "CPU",
-                                    visible(&data.cpu, from_x),
+                                    downsample_visible(&data.cpu, visible_x, buckets)
+                                        .into_plot_points(),
                                     !show_cores,
                                 ));
                                 add_events(plot_ui);
@@ -1608,14 +1643,17 @@ impl DetailView {
                 ChartKind::Memory => {
                     chart_header(ui, kind, &[], |_| {});
                     let mem_kinds = event_kinds.clone();
+                    let mem_series = downsample_visible(&data.mem, visible_x, buckets);
                     watch(
                         chart(kind, format_pct)
                             .include_y(100.0)
                             .y_grid_spacer(percent_grid)
                             .y_axis_formatter(percent_axis_label)
-                            .label_formatter(move |pos| mem_hover_label(pos, mem_mb, &mem_kinds))
+                            .label_formatter(|pos| {
+                                mem_hover_label(pos, &mem_series, &data.mem_mb, &mem_kinds)
+                            })
                             .show(ui, |plot_ui| {
-                                plot_ui.line(main_line(MEM_SERIES, mem_points, true));
+                                plot_ui.line(main_line(MEM_SERIES, mem_series.points(), true));
                                 add_events(plot_ui);
                             }),
                     );
@@ -1628,8 +1666,17 @@ impl DetailView {
                         |_| {},
                     );
                     watch(chart(kind, format_rate).show(ui, |plot_ui| {
-                        plot_ui.line(main_line("Read", visible(&data.disk_read, from_x), false));
-                        plot_ui.line(second_line("Write", visible(&data.disk_write, from_x)));
+                        plot_ui.line(main_line(
+                            "Read",
+                            downsample_visible(&data.disk_read, visible_x, buckets)
+                                .into_plot_points(),
+                            false,
+                        ));
+                        plot_ui.line(second_line(
+                            "Write",
+                            downsample_visible(&data.disk_write, visible_x, buckets)
+                                .into_plot_points(),
+                        ));
                         add_events(plot_ui);
                     }));
                 }
@@ -1641,8 +1688,15 @@ impl DetailView {
                         |_| {},
                     );
                     watch(chart(kind, format_rate).show(ui, |plot_ui| {
-                        plot_ui.line(main_line("Received", visible(&data.net_rx, from_x), false));
-                        plot_ui.line(second_line("Sent", visible(&data.net_tx, from_x)));
+                        plot_ui.line(main_line(
+                            "Received",
+                            downsample_visible(&data.net_rx, visible_x, buckets).into_plot_points(),
+                            false,
+                        ));
+                        plot_ui.line(second_line(
+                            "Sent",
+                            downsample_visible(&data.net_tx, visible_x, buckets).into_plot_points(),
+                        ));
                         add_events(plot_ui);
                     }));
                 }
@@ -1654,7 +1708,12 @@ impl DetailView {
                             .y_grid_spacer(percent_grid)
                             .y_axis_formatter(percent_axis_label)
                             .show(ui, |plot_ui| {
-                                plot_ui.line(main_line("GPU", visible(&data.gpu, from_x), true));
+                                plot_ui.line(main_line(
+                                    "GPU",
+                                    downsample_visible(&data.gpu, visible_x, buckets)
+                                        .into_plot_points(),
+                                    true,
+                                ));
                                 add_events(plot_ui);
                             }),
                     );
@@ -1667,17 +1726,27 @@ impl DetailView {
                         |_| {},
                     );
                     let perf_kinds = event_kinds.clone();
+                    let perf_series = downsample_visible(&data.perf, visible_x, buckets);
                     watch(
                         chart(kind, format_pct)
                             .include_y(100.0)
                             .y_grid_spacer(percent_grid)
                             .y_axis_formatter(percent_axis_label)
-                            .label_formatter(move |pos| {
-                                perf_hover_label(pos, perf_freq_mhz, &perf_kinds)
+                            .label_formatter(|pos| {
+                                perf_hover_label(
+                                    pos,
+                                    &perf_series,
+                                    &data.perf_freq_mhz,
+                                    &perf_kinds,
+                                )
                             })
                             .show(ui, |plot_ui| {
-                                plot_ui.line(main_line(PERF_SERIES, perf_points, false));
-                                plot_ui.line(second_line("Limit", visible(&data.limit, from_x)));
+                                plot_ui.line(main_line(PERF_SERIES, perf_series.points(), false));
+                                plot_ui.line(second_line(
+                                    "Limit",
+                                    downsample_visible(&data.limit, visible_x, buckets)
+                                        .into_plot_points(),
+                                ));
                                 add_events(plot_ui);
                             }),
                     );
@@ -1687,7 +1756,8 @@ impl DetailView {
                     watch(chart(kind, format_queue).show(ui, |plot_ui| {
                         plot_ui.line(main_line(
                             "Disk queue",
-                            visible(&data.disk_queue, from_x),
+                            downsample_visible(&data.disk_queue, visible_x, buckets)
+                                .into_plot_points(),
                             true,
                         ));
                         add_events(plot_ui);
@@ -1711,9 +1781,13 @@ impl DetailView {
                                 for (i, (sensor, _, points)) in data.temps.lines.iter().enumerate()
                                 {
                                     plot_ui.line(
-                                        Line::new(sensor.clone(), visible(points, from_x))
-                                            .color(theme::SERIES[i % theme::SERIES.len()])
-                                            .width(1.5),
+                                        Line::new(
+                                            sensor.clone(),
+                                            downsample_visible(points, visible_x, buckets)
+                                                .into_plot_points(),
+                                        )
+                                        .color(theme::SERIES[i % theme::SERIES.len()])
+                                        .width(1.5),
                                     );
                                 }
                                 add_events(plot_ui);
@@ -1731,7 +1805,8 @@ impl DetailView {
                     watch(chart(kind, format_per_sec).show(ui, |plot_ui| {
                         plot_ui.line(main_line(
                             "Context switches",
-                            visible(&data.ctx_switches, from_x),
+                            downsample_visible(&data.ctx_switches, visible_x, buckets)
+                                .into_plot_points(),
                             true,
                         ));
                         add_events(plot_ui);
@@ -1742,7 +1817,8 @@ impl DetailView {
                     watch(chart(kind, format_per_sec).show(ui, |plot_ui| {
                         plot_ui.line(main_line(
                             "Page faults",
-                            visible(&data.page_faults, from_x),
+                            downsample_visible(&data.page_faults, visible_x, buckets)
+                                .into_plot_points(),
                             true,
                         ));
                         add_events(plot_ui);
@@ -1805,10 +1881,11 @@ impl DetailView {
                 }
             }
         });
+        let timeline_cpu = downsample_visible(&self.chart_data.cpu, None, buckets);
         let timeline_action = timeline(
             ui,
             session_id,
-            &self.chart_data.cpu,
+            timeline_cpu.points(),
             session_x,
             &mut self.selection,
             &mut self.drag_start,
@@ -2285,14 +2362,33 @@ mod tests {
 
     #[test]
     fn memory_hover_shows_percent_and_absolute_megabytes() {
+        let mem_points = [PlotPoint::new(16.0, 30.6), PlotPoint::new(17.4, 34.97)];
         let mem_mb = [(20_000.0, 65_329.0), (22_848.0, 65_329.0)];
+        let borrowed = SeriesSlice::Borrowed {
+            points: &mem_points,
+            start: 0,
+        };
         let pos = HoverPosition::NearDataPoint {
             plot_name: MEM_SERIES,
             position: egui_plot::PlotPoint::new(17.4, 34.97),
             index: 1,
         };
         assert_eq!(
-            mem_hover_label(&pos, &mem_mb, &[]).as_deref(),
+            mem_hover_label(&pos, &borrowed, &mem_mb, &[]).as_deref(),
+            Some("Memory: 35% (22848 MB of 65329 MB)\n17.4 s")
+        );
+        // Downsampled hover index maps back through `orig_indices`.
+        let downsampled = SeriesSlice::Downsampled {
+            points: vec![mem_points[1]],
+            orig_indices: vec![1],
+        };
+        let pos_ds = HoverPosition::NearDataPoint {
+            plot_name: MEM_SERIES,
+            position: egui_plot::PlotPoint::new(17.4, 34.97),
+            index: 0,
+        };
+        assert_eq!(
+            mem_hover_label(&pos_ds, &downsampled, &mem_mb, &[]).as_deref(),
             Some("Memory: 35% (22848 MB of 65329 MB)\n17.4 s")
         );
         // Event markers on the memory chart hover as what happened + time.
@@ -2303,7 +2399,7 @@ mod tests {
             index: 0,
         };
         assert_eq!(
-            mem_hover_label(&pos, &mem_mb, &kinds).as_deref(),
+            mem_hover_label(&pos, &borrowed, &mem_mb, &kinds).as_deref(),
             Some("Memory spike\n3.0 s")
         );
     }
@@ -2345,14 +2441,19 @@ mod tests {
 
     #[test]
     fn cpu_performance_hover_shows_the_clock() {
+        let perf_points = [PlotPoint::new(11.0, 100.0), PlotPoint::new(12.0, 106.9)];
         let freqs = [3600.0, 3850.1];
+        let borrowed = SeriesSlice::Borrowed {
+            points: &perf_points,
+            start: 0,
+        };
         let pos = HoverPosition::NearDataPoint {
             plot_name: PERF_SERIES,
             position: egui_plot::PlotPoint::new(12.0, 106.9),
             index: 1,
         };
         assert_eq!(
-            perf_hover_label(&pos, &freqs, &[]).as_deref(),
+            perf_hover_label(&pos, &borrowed, &freqs, &[]).as_deref(),
             Some("Performance: 107% (3.85 GHz)\n12.0 s")
         );
         // The limit line is a plain percentage.
@@ -2362,7 +2463,7 @@ mod tests {
             index: 1,
         };
         assert_eq!(
-            perf_hover_label(&pos, &freqs, &[]).as_deref(),
+            perf_hover_label(&pos, &borrowed, &freqs, &[]).as_deref(),
             Some("Limit: 100%\n12.0 s")
         );
     }
@@ -2535,11 +2636,13 @@ mod tests {
             host_info: None,
         };
         let chart_data = ChartData::new(started_at, &metrics);
+        let summary = Summary::of(&chart_data);
         DetailView {
             session,
             metrics,
             events: Vec::new(),
             chart_data,
+            summary,
             process_table: None,
             show_all_processes: false,
             process_sort: ProcessSort::PeakCpu,
@@ -2992,5 +3095,42 @@ mod tests {
             let x = (mem.bounds().min()[0], mem.bounds().max()[0]);
             assert!(!live::bounds_moved(initial, x));
         }
+    }
+
+    #[test]
+    fn dense_multi_hour_session_renders_zooms_and_resets_cleanly() {
+        let ctx = egui::Context::default();
+        // 4-hour 1 Hz session (14,401 samples), well past the downsampling threshold.
+        let mut view = test_detail_view(106, 14_400, false);
+        view.show_cores = true;
+        run_charts_frame(&ctx, &mut view, Vec::new(), 0.0);
+
+        let initial = chart_x_bounds(&ctx, 106, ChartKind::Cpu);
+        assert!(
+            initial.0 <= 1.0 && initial.1 >= 14_399.0,
+            "full-session bounds should still span all 4 hours when downsampled: {initial:?}"
+        );
+
+        // Zoom to a 60 s window and verify all stacked charts stay synced.
+        view.restore_x = Some((5_000.0, 5_060.0));
+        run_charts_frame(&ctx, &mut view, Vec::new(), 0.1);
+        for kind in [
+            ChartKind::Cpu,
+            ChartKind::Memory,
+            ChartKind::Disk,
+            ChartKind::Network,
+        ] {
+            let x = chart_x_bounds(&ctx, 106, kind);
+            assert!(
+                !live::bounds_moved((5_000.0, 5_060.0), x),
+                "{kind:?} should zoom cleanly on dense session: got {x:?}"
+            );
+        }
+
+        // Reset restores the full 4-hour span.
+        view.reset_all_charts(&ctx, "reset dense session");
+        run_charts_frame(&ctx, &mut view, Vec::new(), 0.2);
+        let after_reset = chart_x_bounds(&ctx, 106, ChartKind::Cpu);
+        assert!(!live::bounds_moved(initial, after_reset));
     }
 }

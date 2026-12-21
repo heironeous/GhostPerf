@@ -14,6 +14,7 @@
 //! (CPU hot-add, or a VM resize) even though it never has in practice yet.
 
 use std::cmp::Ordering;
+use std::collections::{hash_map::Entry, HashMap};
 
 use storage::MetricSample;
 
@@ -126,7 +127,7 @@ struct Acc {
 /// avoid merging two different processes without needing a real start-time
 /// based identity.
 pub fn aggregate_processes(samples: &[MetricSample], range: Option<(i64, i64)>) -> Vec<ProcessAgg> {
-    let mut by_key: Vec<(u32, String, Acc)> = Vec::new();
+    let mut by_key: HashMap<(u32, &str), Acc> = HashMap::new();
 
     for sample in samples {
         if let Some((start, end)) = range {
@@ -138,11 +139,9 @@ pub fn aggregate_processes(samples: &[MetricSample], range: Option<(i64, i64)>) 
         for p in &sample.top_processes {
             let normalized = normalize_cpu_pct(p.cpu_pct, cores);
             let disk_bps = p.disk_read_bps + p.disk_write_bps;
-            match by_key
-                .iter_mut()
-                .find(|(pid, name, _)| *pid == p.pid && name == &p.name)
-            {
-                Some((_, _, acc)) => {
+            match by_key.entry((p.pid, p.name.as_str())) {
+                Entry::Occupied(mut entry) => {
+                    let acc = entry.get_mut();
                     acc.agg.sample_count += 1;
                     acc.agg.avg_cpu_pct += normalized;
                     acc.agg.peak_cpu_pct = acc.agg.peak_cpu_pct.max(normalized);
@@ -168,43 +167,39 @@ pub fn aggregate_processes(samples: &[MetricSample], range: Option<(i64, i64)>) 
                         acc.thread_samples += 1;
                     }
                 }
-                None => {
-                    by_key.push((
-                        p.pid,
-                        p.name.clone(),
-                        Acc {
-                            agg: ProcessAgg {
-                                pid: p.pid,
-                                name: p.name.clone(),
-                                sample_count: 1,
-                                avg_cpu_pct: normalized,
-                                peak_cpu_pct: normalized,
-                                peak_mem_mb: p.mem_mb,
-                                mem_delta_mb: 0.0,
-                                peak_disk_bps: disk_bps,
-                                peak_handle_count: p.handle_count,
-                                handle_delta: None,
-                                peak_thread_count: p.thread_count,
-                                thread_delta: None,
-                            },
-                            first_mem_mb: p.mem_mb,
-                            last_mem_mb: p.mem_mb,
-                            first_handles: p.handle_count,
-                            last_handles: p.handle_count,
-                            handle_samples: usize::from(p.handle_count.is_some()),
-                            first_threads: p.thread_count,
-                            last_threads: p.thread_count,
-                            thread_samples: usize::from(p.thread_count.is_some()),
+                Entry::Vacant(entry) => {
+                    entry.insert(Acc {
+                        agg: ProcessAgg {
+                            pid: p.pid,
+                            name: p.name.clone(),
+                            sample_count: 1,
+                            avg_cpu_pct: normalized,
+                            peak_cpu_pct: normalized,
+                            peak_mem_mb: p.mem_mb,
+                            mem_delta_mb: 0.0,
+                            peak_disk_bps: disk_bps,
+                            peak_handle_count: p.handle_count,
+                            handle_delta: None,
+                            peak_thread_count: p.thread_count,
+                            thread_delta: None,
                         },
-                    ));
+                        first_mem_mb: p.mem_mb,
+                        last_mem_mb: p.mem_mb,
+                        first_handles: p.handle_count,
+                        last_handles: p.handle_count,
+                        handle_samples: usize::from(p.handle_count.is_some()),
+                        first_threads: p.thread_count,
+                        last_threads: p.thread_count,
+                        thread_samples: usize::from(p.thread_count.is_some()),
+                    });
                 }
             }
         }
     }
 
     by_key
-        .into_iter()
-        .map(|(_, _, mut acc)| {
+        .into_values()
+        .map(|mut acc| {
             acc.agg.avg_cpu_pct /= acc.agg.sample_count as f32;
             acc.agg.mem_delta_mb = acc.last_mem_mb - acc.first_mem_mb;
             if acc.handle_samples >= 2 {

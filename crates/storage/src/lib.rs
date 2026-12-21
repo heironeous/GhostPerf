@@ -293,6 +293,8 @@ pub struct PendingData {
 /// over a channel (see `agent`'s writer thread).
 pub struct Store {
     conn: Connection,
+    read_only: bool,
+    has_summaries_table: bool,
 }
 
 impl Store {
@@ -301,10 +303,15 @@ impl Store {
         conn.busy_timeout(BUSY_TIMEOUT)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
-        let store = Self { conn };
+        let mut store = Self {
+            conn,
+            read_only: false,
+            has_summaries_table: false,
+        };
         if !store.schema_is_current()? {
             store.migrate()?;
         }
+        store.has_summaries_table = true;
         Ok(store)
     }
 
@@ -315,7 +322,12 @@ impl Store {
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let conn = Connection::open_with_flags(path, flags)?;
         conn.busy_timeout(BUSY_TIMEOUT)?;
-        Ok(Self { conn })
+        let has_summaries_table = Self::table_exists(&conn, "session_summaries")?;
+        Ok(Self {
+            conn,
+            read_only: true,
+            has_summaries_table,
+        })
     }
 
     /// Opens an existing database for the UI: read-write (so rename/delete
@@ -328,15 +340,29 @@ impl Store {
         match Connection::open_with_flags(path, flags) {
             Ok(conn) => {
                 conn.busy_timeout(BUSY_TIMEOUT)?;
-                let store = Self { conn };
+                let mut store = Self {
+                    conn,
+                    read_only: false,
+                    has_summaries_table: false,
+                };
                 if !store.schema_is_current()? {
                     store.migrate()?;
                 }
+                store.has_summaries_table = true;
                 Ok(store)
             }
             Err(e) if path.exists() => Self::open_read_only(path).or(Err(e.into())),
             Err(e) => Err(e.into()),
         }
+    }
+
+    fn table_exists(conn: &Connection, name: &str) -> Result<bool> {
+        let exists: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            params![name],
+            |row| row.get(0),
+        )?;
+        Ok(exists > 0)
     }
 
     /// Overrides the connection's `busy_timeout` (defaults to 5 s).
@@ -350,11 +376,11 @@ impl Store {
     fn schema_is_current(&self) -> Result<bool> {
         let tables: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM sqlite_master \
-             WHERE type = 'table' AND name IN ('sessions', 'metrics', 'events')",
+             WHERE type = 'table' AND name IN ('sessions', 'metrics', 'events', 'session_summaries')",
             [],
             |row| row.get(0),
         )?;
-        if tables < 3 {
+        if tables < 4 {
             return Ok(false);
         }
         let mut stmt = self.conn.prepare("PRAGMA table_info(metrics)")?;
@@ -405,6 +431,18 @@ impl Store {
 
             CREATE INDEX IF NOT EXISTS idx_events_session_ts
                 ON events(session_id, ts);
+
+            CREATE TABLE IF NOT EXISTS session_summaries (
+                session_id        INTEGER PRIMARY KEY REFERENCES sessions(id),
+                sample_count      INTEGER NOT NULL,
+                avg_cpu_pct       REAL,
+                peak_cpu_pct      REAL,
+                peak_mem_used_mb  REAL,
+                peak_mem_used_pct REAL,
+                event_counts_json TEXT NOT NULL,
+                peak_temps_json   TEXT NOT NULL,
+                last_sample_ts    INTEGER
+            );
             "#,
         )?;
 
@@ -474,10 +512,16 @@ impl Store {
     }
 
     pub fn stop_session(&self, session_id: i64, ended_at: i64) -> Result<()> {
-        self.conn.execute(
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
             "UPDATE sessions SET ended_at = ?1 WHERE id = ?2",
             params![ended_at, session_id],
         )?;
+        if self.has_summaries_table {
+            let summary = Self::compute_session_summary(&tx, session_id)?;
+            Self::write_cached_summary(&tx, session_id, &summary)?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -491,7 +535,16 @@ impl Store {
     /// of the whole machine can be hours later; stamping it then made the
     /// session's duration include all that downtime.
     pub fn close_orphaned_sessions(&self) -> Result<usize> {
-        let n = self.conn.execute(
+        let tx = self.conn.unchecked_transaction()?;
+        let open_ids: Vec<i64> = {
+            let mut stmt = tx.prepare("SELECT id FROM sessions WHERE ended_at IS NULL")?;
+            let rows = stmt.query_map([], |row| row.get(0))?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        if open_ids.is_empty() {
+            return Ok(0);
+        }
+        let n = tx.execute(
             "UPDATE sessions SET ended_at = MAX(
                  started_at,
                  COALESCE((SELECT MAX(ts) FROM metrics WHERE session_id = sessions.id), started_at),
@@ -500,6 +553,13 @@ impl Store {
              WHERE ended_at IS NULL",
             [],
         )?;
+        if self.has_summaries_table {
+            for id in open_ids {
+                let summary = Self::compute_session_summary(&tx, id)?;
+                Self::write_cached_summary(&tx, id, &summary)?;
+            }
+        }
+        tx.commit()?;
         Ok(n)
     }
 
@@ -545,6 +605,12 @@ impl Store {
                 ])?;
             }
         }
+        if self.has_summaries_table {
+            tx.execute(
+                "DELETE FROM session_summaries WHERE session_id = ?1",
+                params![session_id],
+            )?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -558,6 +624,12 @@ impl Store {
             for e in events {
                 stmt.execute(params![session_id, e.ts, e.kind, e.value, e.detail])?;
             }
+        }
+        if self.has_summaries_table {
+            tx.execute(
+                "DELETE FROM session_summaries WHERE session_id = ?1",
+                params![session_id],
+            )?;
         }
         tx.commit()?;
         Ok(())
@@ -709,9 +781,212 @@ impl Store {
         Ok(())
     }
 
-    /// Cheap aggregate stats for a session's list-view row, computed in SQL
-    /// so the UI doesn't have to load every sample just to show a summary.
+    /// Aggregate stats for a session's list-view row. Completed sessions read
+    /// from the `session_summaries` cache (and lazily backfill once if missing);
+    /// actively recording sessions (`ended_at IS NULL`) are computed live.
     pub fn session_summary(&self, session_id: i64) -> Result<SessionSummary> {
+        let ended_at: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT ended_at FROM sessions WHERE id = ?1",
+                params![session_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+
+        if ended_at.is_some() && self.has_summaries_table {
+            if let Some(cached) = self.read_cached_summary(session_id)? {
+                return Ok(cached);
+            }
+        }
+
+        let summary = Self::compute_session_summary(&self.conn, session_id)?;
+        if ended_at.is_some() && self.has_summaries_table && !self.read_only {
+            Self::write_cached_summary(&self.conn, session_id, &summary)?;
+        }
+        Ok(summary)
+    }
+
+    /// Lists all sessions (newest first) paired with their summaries in a
+    /// single join against `session_summaries`, avoiding an `N+1` full-table
+    /// `metrics` / `json_each(temps_json)` scan on every UI refresh. Completed
+    /// sessions without a cached row (e.g. from before `session_summaries`
+    /// existed) are lazily backfilled once; only still-recording sessions
+    /// (`ended_at IS NULL`) are computed live.
+    pub fn list_sessions_with_summaries(&self) -> Result<Vec<(Session, SessionSummary)>> {
+        if !self.has_summaries_table {
+            return self
+                .list_sessions()?
+                .into_iter()
+                .map(|s| {
+                    let summary = Self::compute_session_summary(&self.conn, s.id)?;
+                    Ok((s, summary))
+                })
+                .collect();
+        }
+
+        let mut stmt = self.conn.prepare(
+            "SELECT
+                 s.id, s.started_at, s.ended_at, s.label, s.host_info,
+                 ss.sample_count, ss.avg_cpu_pct, ss.peak_cpu_pct,
+                 ss.peak_mem_used_mb, ss.peak_mem_used_pct,
+                 ss.event_counts_json, ss.peak_temps_json, ss.last_sample_ts
+             FROM sessions s
+             LEFT JOIN session_summaries ss ON ss.session_id = s.id
+             ORDER BY s.started_at DESC",
+        )?;
+
+        let raw_rows = stmt
+            .query_map([], |row| {
+                let session = Session {
+                    id: row.get(0)?,
+                    started_at: row.get(1)?,
+                    ended_at: row.get(2)?,
+                    label: row.get(3)?,
+                    host_info: row.get(4)?,
+                };
+                let cached = match row.get::<_, Option<i64>>(5)? {
+                    Some(sample_count) => Some((
+                        sample_count,
+                        row.get::<_, Option<f64>>(6)?,
+                        row.get::<_, Option<f64>>(7)?,
+                        row.get::<_, Option<f64>>(8)?,
+                        row.get::<_, Option<f64>>(9)?,
+                        row.get::<_, String>(10)?,
+                        row.get::<_, String>(11)?,
+                        row.get::<_, Option<i64>>(12)?,
+                    )),
+                    None => None,
+                };
+                Ok((session, cached))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        drop(stmt);
+
+        let mut out = Vec::with_capacity(raw_rows.len());
+        let mut to_backfill: Vec<(i64, SessionSummary)> = Vec::new();
+        for (session, cached) in raw_rows {
+            let summary = match (session.ended_at.is_some(), cached) {
+                (
+                    true,
+                    Some((
+                        sample_count,
+                        avg_cpu_pct,
+                        peak_cpu_pct,
+                        peak_mem_used_mb,
+                        peak_mem_used_pct,
+                        event_counts_json,
+                        peak_temps_json,
+                        last_sample_ts,
+                    )),
+                ) => SessionSummary {
+                    sample_count,
+                    avg_cpu_pct,
+                    peak_cpu_pct,
+                    peak_mem_used_mb,
+                    peak_mem_used_pct,
+                    event_counts: serde_json::from_str(&event_counts_json)?,
+                    peak_temps: serde_json::from_str(&peak_temps_json)?,
+                    last_sample_ts,
+                },
+                (completed, _) => {
+                    let computed = Self::compute_session_summary(&self.conn, session.id)?;
+                    if completed && !self.read_only {
+                        to_backfill.push((session.id, computed.clone()));
+                    }
+                    computed
+                }
+            };
+            out.push((session, summary));
+        }
+
+        if !to_backfill.is_empty() {
+            let tx = self.conn.unchecked_transaction()?;
+            for (id, summary) in &to_backfill {
+                Self::write_cached_summary(&tx, *id, summary)?;
+            }
+            tx.commit()?;
+        }
+
+        Ok(out)
+    }
+
+    fn read_cached_summary(&self, session_id: i64) -> Result<Option<SessionSummary>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT sample_count, avg_cpu_pct, peak_cpu_pct, peak_mem_used_mb, \
+                        peak_mem_used_pct, event_counts_json, peak_temps_json, last_sample_ts \
+                 FROM session_summaries WHERE session_id = ?1",
+                params![session_id],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, Option<f64>>(1)?,
+                        row.get::<_, Option<f64>>(2)?,
+                        row.get::<_, Option<f64>>(3)?,
+                        row.get::<_, Option<f64>>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, String>(6)?,
+                        row.get::<_, Option<i64>>(7)?,
+                    ))
+                },
+            )
+            .optional()?;
+        match row {
+            Some((
+                sample_count,
+                avg_cpu_pct,
+                peak_cpu_pct,
+                peak_mem_used_mb,
+                peak_mem_used_pct,
+                event_counts_json,
+                peak_temps_json,
+                last_sample_ts,
+            )) => Ok(Some(SessionSummary {
+                sample_count,
+                avg_cpu_pct,
+                peak_cpu_pct,
+                peak_mem_used_mb,
+                peak_mem_used_pct,
+                event_counts: serde_json::from_str(&event_counts_json)?,
+                peak_temps: serde_json::from_str(&peak_temps_json)?,
+                last_sample_ts,
+            })),
+            None => Ok(None),
+        }
+    }
+
+    fn write_cached_summary(
+        conn: &Connection,
+        session_id: i64,
+        summary: &SessionSummary,
+    ) -> Result<()> {
+        let event_counts_json = serde_json::to_string(&summary.event_counts)?;
+        let peak_temps_json = serde_json::to_string(&summary.peak_temps)?;
+        conn.execute(
+            "INSERT OR REPLACE INTO session_summaries (
+                 session_id, sample_count, avg_cpu_pct, peak_cpu_pct,
+                 peak_mem_used_mb, peak_mem_used_pct, event_counts_json,
+                 peak_temps_json, last_sample_ts
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                session_id,
+                summary.sample_count,
+                summary.avg_cpu_pct,
+                summary.peak_cpu_pct,
+                summary.peak_mem_used_mb,
+                summary.peak_mem_used_pct,
+                event_counts_json,
+                peak_temps_json,
+                summary.last_sample_ts,
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn compute_session_summary(conn: &Connection, session_id: i64) -> Result<SessionSummary> {
         // The percentage mirrors `MetricSample::mem_used_pct`; NULLIF turns a
         // zero total into NULL (ignored by MAX) instead of a division by zero.
         let (
@@ -721,7 +996,7 @@ impl Store {
             peak_mem_used_mb,
             peak_mem_used_pct,
             last_sample_ts,
-        ) = self.conn.query_row(
+        ) = conn.query_row(
             "SELECT COUNT(*), AVG(cpu_pct), MAX(cpu_pct), MAX(mem_used_mb), \
              MAX(mem_used_mb * 100.0 / NULLIF(mem_used_mb + mem_available_mb, 0)), MAX(ts) \
              FROM metrics WHERE session_id = ?1",
@@ -738,9 +1013,8 @@ impl Store {
             },
         )?;
 
-        let mut stmt = self
-            .conn
-            .prepare("SELECT kind, COUNT(*) FROM events WHERE session_id = ?1 GROUP BY kind")?;
+        let mut stmt =
+            conn.prepare("SELECT kind, COUNT(*) FROM events WHERE session_id = ?1 GROUP BY kind")?;
         let event_counts = stmt
             .query_map(params![session_id], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
@@ -749,7 +1023,7 @@ impl Store {
 
         // In SQL, like the rest of the summary, so the list doesn't load
         // every sample: `json_each` expands each row's array of readings.
-        let mut stmt = self.conn.prepare(
+        let mut stmt = conn.prepare(
             "SELECT json_extract(t.value, '$.kind') AS kind, \
                     MAX(json_extract(t.value, '$.celsius')) AS peak \
              FROM metrics, json_each(metrics.temps_json) AS t \
@@ -787,6 +1061,12 @@ impl Store {
             "DELETE FROM events WHERE session_id = ?1",
             params![session_id],
         )?;
+        if self.has_summaries_table {
+            tx.execute(
+                "DELETE FROM session_summaries WHERE session_id = ?1",
+                params![session_id],
+            )?;
+        }
         tx.execute("DELETE FROM sessions WHERE id = ?1", params![session_id])?;
         tx.commit()?;
         Ok(())
@@ -819,6 +1099,13 @@ impl Store {
              (SELECT id FROM sessions WHERE started_at < ?1 AND ended_at IS NOT NULL)",
             params![cutoff_ts],
         )?;
+        if self.has_summaries_table {
+            tx.execute(
+                "DELETE FROM session_summaries WHERE session_id IN \
+                 (SELECT id FROM sessions WHERE started_at < ?1 AND ended_at IS NOT NULL)",
+                params![cutoff_ts],
+            )?;
+        }
         let n = tx.execute(
             "DELETE FROM sessions WHERE started_at < ?1 AND ended_at IS NOT NULL",
             params![cutoff_ts],
@@ -1718,8 +2005,202 @@ mod tests {
         store.delete_session(id).unwrap();
         assert!(store.get_session(id).unwrap().is_none());
         assert!(store.events_for_session(id).unwrap().is_empty());
+        let cached: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM session_summaries WHERE session_id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(cached, 0);
 
         drop(store);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", db_path.display()));
+        }
+    }
+
+    #[test]
+    fn stop_session_caches_summary_and_list_uses_cached_rows() {
+        let store = Store::open(":memory:").unwrap();
+        let id = store.start_session(1000, Some("done"), None).unwrap();
+        let mut s = minimal_sample(1500);
+        s.cpu_pct = 77.5;
+        s.temps = vec![temp("GPU 0", SensorKind::Gpu, 68.0)];
+        store.insert_metrics_batch(id, &[s]).unwrap();
+        store
+            .insert_events_batch(
+                id,
+                &[NewEvent {
+                    ts: 1500,
+                    kind: "stall".into(),
+                    value: 90.0,
+                    detail: None,
+                }],
+            )
+            .unwrap();
+        store.stop_session(id, 2000).unwrap();
+
+        let cached_rows: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM session_summaries WHERE session_id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(cached_rows, 1);
+
+        // Delete raw metrics directly behind Store's back to prove
+        // `list_sessions_with_summaries` and `session_summary` serve from the
+        // cached summary rather than re-scanning `metrics`.
+        store
+            .conn
+            .execute("DELETE FROM metrics WHERE session_id = ?1", params![id])
+            .unwrap();
+
+        let rows = store.list_sessions_with_summaries().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].1.sample_count, 1);
+        assert_eq!(rows[0].1.peak_cpu_pct, Some(77.5));
+        assert_eq!(rows[0].1.peak_temps, vec![(SensorKind::Gpu, 68.0)]);
+        assert_eq!(rows[0].1.event_counts, vec![("stall".to_string(), 1)]);
+
+        let single = store.session_summary(id).unwrap();
+        assert_eq!(single.peak_cpu_pct, Some(77.5));
+    }
+
+    #[test]
+    fn list_sessions_with_summaries_backfills_completed_sessions_and_keeps_active_live() {
+        let store = Store::open(":memory:").unwrap();
+
+        let done = store.start_session(1000, Some("legacy"), None).unwrap();
+        let mut s1 = minimal_sample(1500);
+        s1.cpu_pct = 42.0;
+        store.insert_metrics_batch(done, &[s1]).unwrap();
+        store.stop_session(done, 2000).unwrap();
+        // Simulate a legacy completed session created before `session_summaries`.
+        store
+            .conn
+            .execute(
+                "DELETE FROM session_summaries WHERE session_id = ?1",
+                params![done],
+            )
+            .unwrap();
+
+        let active = store.start_session(3000, Some("live"), None).unwrap();
+        let mut s2 = minimal_sample(3500);
+        s2.cpu_pct = 15.0;
+        store.insert_metrics_batch(active, &[s2]).unwrap();
+
+        let first = store.list_sessions_with_summaries().unwrap();
+        assert_eq!(first.len(), 2);
+        assert_eq!(first[0].0.id, active);
+        assert_eq!(first[0].1.peak_cpu_pct, Some(15.0));
+        assert_eq!(first[1].0.id, done);
+        assert_eq!(first[1].1.peak_cpu_pct, Some(42.0));
+
+        // Legacy completed session is now cached; active session is NOT cached.
+        let cached_ids: Vec<i64> = {
+            let mut stmt = store
+                .conn
+                .prepare("SELECT session_id FROM session_summaries ORDER BY session_id")
+                .unwrap();
+            stmt.query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        assert_eq!(cached_ids, vec![done]);
+
+        // Active session reflects new samples immediately on next refresh.
+        let mut s3 = minimal_sample(4000);
+        s3.cpu_pct = 88.0;
+        store.insert_metrics_batch(active, &[s3]).unwrap();
+        let second = store.list_sessions_with_summaries().unwrap();
+        assert_eq!(second[0].1.peak_cpu_pct, Some(88.0));
+        assert_eq!(second[0].1.sample_count, 2);
+    }
+
+    #[test]
+    fn close_orphaned_sessions_and_prune_keep_summary_cache_consistent() {
+        let store = Store::open(":memory:").unwrap();
+        let orphan = store.start_session(1000, None, None).unwrap();
+        let mut s = minimal_sample(1500);
+        s.cpu_pct = 64.0;
+        store.insert_metrics_batch(orphan, &[s]).unwrap();
+
+        assert_eq!(store.close_orphaned_sessions().unwrap(), 1);
+        let cached: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM session_summaries WHERE session_id = ?1",
+                params![orphan],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(cached, 1);
+        assert_eq!(
+            store.session_summary(orphan).unwrap().peak_cpu_pct,
+            Some(64.0)
+        );
+
+        assert_eq!(store.prune_older_than(5000).unwrap(), 1);
+        let remaining: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM session_summaries", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(remaining, 0);
+    }
+
+    #[test]
+    fn open_read_only_reads_legacy_db_without_session_summaries_table() {
+        let db_path = std::env::temp_dir().join(format!(
+            "ghostperf-legacy-ro-test-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+
+        let id = {
+            let store = Store::open(&db_path).unwrap();
+            let id = store.start_session(1000, Some("old"), None).unwrap();
+            let mut s = minimal_sample(1200);
+            s.cpu_pct = 33.0;
+            store.insert_metrics_batch(id, &[s]).unwrap();
+            store.stop_session(id, 2000).unwrap();
+            store
+                .conn
+                .execute_batch("DROP TABLE session_summaries;")
+                .unwrap();
+            store
+                .conn
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+                .unwrap();
+            id
+        };
+
+        let mut perms = std::fs::metadata(&db_path).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&db_path, perms).unwrap();
+
+        let ro = Store::open_read_only(&db_path).unwrap();
+        let rows = ro.list_sessions_with_summaries().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0.id, id);
+        assert_eq!(rows[0].1.peak_cpu_pct, Some(33.0));
+        assert_eq!(ro.session_summary(id).unwrap().peak_cpu_pct, Some(33.0));
+        drop(ro);
+
+        let mut perms = std::fs::metadata(&db_path).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        std::fs::set_permissions(&db_path, perms).unwrap();
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", db_path.display()));
         }
