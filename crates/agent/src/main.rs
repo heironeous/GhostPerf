@@ -5,6 +5,7 @@
 
 mod core;
 mod eventlog;
+mod fps;
 mod ipc;
 mod live;
 mod platform;
@@ -117,7 +118,7 @@ fn run() -> anyhow::Result<()> {
         let live = live.clone();
         let telemetry = telemetry.clone();
         std::thread::spawn(move || {
-            let mut sampler = sampler::Sampler::new(live.top_n_processes());
+            let mut sampler = sampler::Sampler::new(live.top_n_processes(), live.etw_fps_enabled());
             let interval = || live.sample_interval();
             // Active for either reason a sample is needed: a session is
             // recording, or the overlay polled `live` recently enough that
@@ -142,6 +143,7 @@ fn run() -> anyhow::Result<()> {
                 }
                 sampling_loop::Step::Sample => {
                     sampler.set_top_n(live.top_n_processes());
+                    sampler.set_etw_fps_enabled(live.etw_fps_enabled());
                     let sample = sampler.sample(now_millis());
                     let snapshot = telemetry::LiveSnapshot::from_sample(&sample);
                     // Only persisted if a session is actually recording

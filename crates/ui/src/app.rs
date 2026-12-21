@@ -7,11 +7,12 @@ use crate::data::Db;
 use crate::startup::Startup;
 use crate::theme;
 use crate::views::trailing::Trailing;
-use crate::views::{session_detail, session_list, settings};
+use crate::views::{compare, session_detail, session_list, settings};
 
 pub enum View {
     Sessions(session_list::SessionsView),
     Detail(Box<session_detail::DetailView>),
+    Compare(Box<compare::CompareView>),
     Settings(settings::SettingsView),
 }
 
@@ -20,6 +21,7 @@ pub enum View {
 /// back to the enclosing enum.
 pub enum Action {
     OpenDetail(i64),
+    OpenCompare(Option<i64>, Option<i64>),
     OpenSettings,
     BackToSessions,
 }
@@ -87,6 +89,11 @@ impl GhostPerfApp {
                         Ok(detail) => self.view = View::Detail(Box::new(detail)),
                         Err(e) => log::error!("failed to open session {id}: {e:#}"),
                     }
+                }
+            }
+            Action::OpenCompare(a, b) => {
+                if let Some(db) = &self.db {
+                    self.view = View::Compare(Box::new(compare::CompareView::load(db, a, b)));
                 }
             }
             Action::OpenSettings => {
@@ -198,6 +205,8 @@ impl eframe::App for GhostPerfApp {
         let bar = egui::Frame::new()
             .fill(theme::CARD)
             .inner_margin(egui::Margin::symmetric(16, 8));
+        let on_sessions = matches!(self.view, View::Sessions(_));
+        let on_compare = matches!(self.view, View::Compare(_));
         let on_settings = matches!(self.view, View::Settings(_));
         let mut tab_action = None;
         egui::Panel::top("top_bar").frame(bar).show(ui, |ui| {
@@ -216,8 +225,11 @@ impl eframe::App for GhostPerfApp {
                         .color(theme::TEXT),
                 );
                 ui.add_space(12.0);
-                if ui.selectable_label(!on_settings, "Sessions").clicked() {
+                if ui.selectable_label(on_sessions, "Sessions").clicked() {
                     tab_action = Some(Action::BackToSessions);
+                }
+                if ui.selectable_label(on_compare, "Compare").clicked() {
+                    tab_action = Some(Action::OpenCompare(None, None));
                 }
                 if ui.selectable_label(on_settings, "Settings").clicked() {
                     tab_action = Some(Action::OpenSettings);
@@ -263,6 +275,10 @@ impl eframe::App for GhostPerfApp {
                     // it shows a live session.
                     View::Sessions(v) => v.ui(ui, db, link),
                     View::Detail(v) => v.ui(ui, db, link),
+                    View::Compare(v) => {
+                        link.watch(None);
+                        v.ui(ui, db)
+                    }
                     View::Settings(v) => {
                         link.watch(None);
                         v.ui(ui)

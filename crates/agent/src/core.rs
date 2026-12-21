@@ -36,6 +36,7 @@ const SPIKE_HYSTERESIS_PCT: f32 = 5.0;
 struct SpikeWatch {
     cpu_high: bool,
     mem_high: bool,
+    frametime_high: bool,
 }
 
 impl SpikeWatch {
@@ -73,6 +74,29 @@ impl SpikeWatch {
                 }
             } else if mem_pct < config.mem_spike_threshold_pct - SPIKE_HYSTERESIS_PCT {
                 self.mem_high = false;
+            }
+        }
+
+        if let Some(p99_ms) = sample.frametime_p99_ms {
+            if p99_ms >= config.frametime_spike_threshold_ms {
+                if !self.frametime_high {
+                    self.frametime_high = true;
+                    let fps_note = sample
+                        .fps
+                        .map(|f| format!(" ({f:.0} FPS)"))
+                        .unwrap_or_default();
+                    out.push(NewEvent {
+                        ts: sample.ts,
+                        kind: "frametime_spike".to_string(),
+                        value: p99_ms as f64,
+                        detail: Some(format!(
+                            "1% low frametime reached {p99_ms:.1} ms{fps_note} (threshold {:.0} ms)",
+                            config.frametime_spike_threshold_ms
+                        )),
+                    });
+                }
+            } else if p99_ms < config.frametime_spike_threshold_ms * 0.85 {
+                self.frametime_high = false;
             }
         }
     }
@@ -768,6 +792,8 @@ mod tests {
             disk_queue_len: None,
             temps: Vec::new(),
             cpu_perf: None,
+            fps: None,
+            frametime_p99_ms: None,
             top_processes: Vec::new(),
         }
     }

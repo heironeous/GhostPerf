@@ -115,6 +115,10 @@ pub struct AgentConfig {
     /// A sample with memory utilization (`mem_used_mb` / total) at or above
     /// this is recorded as a `mem_spike` event.
     pub mem_spike_threshold_pct: f32,
+    /// A CPU die/package sensor reaching this temperature (°C) is recorded as
+    /// a `temp_spike` event (when a safe user-mode source such as HWiNFO64 or
+    /// LibreHardwareMonitor is running).
+    pub cpu_temp_threshold_c: f32,
     /// A GPU reaching this temperature (°C) is recorded as a `temp_spike`
     /// event. The default sits just above where current GPUs start holding
     /// their clocks back (the RTX 3060 Ti's driver reports 83 °C as its
@@ -143,6 +147,14 @@ pub struct AgentConfig {
     /// Global hotkey (handled by the tray) to stamp a manual `bookmark` event
     /// during an active recording (or into the Flight Recorder buffer).
     pub bookmark_hotkey: String,
+    /// Passive ETW FPS & frametime tracking (`Microsoft-Windows-DXGI` /
+    /// `DxgKrnl`, PresentMon-style — no DLL injection). Gracefully disables
+    /// itself if the process lacks Administrator / `Performance Log Users`
+    /// privileges.
+    pub etw_fps_enabled: bool,
+    /// Single-frame duration (ms) at or above which a `frametime_spike` event
+    /// is recorded during a session (e.g. 50 ms = <20 FPS hitch).
+    pub frametime_spike_threshold_ms: f32,
 }
 
 impl Default for AgentConfig {
@@ -159,6 +171,7 @@ impl Default for AgentConfig {
             stall_threshold_ms: 50,
             cpu_spike_threshold_pct: 90.0,
             mem_spike_threshold_pct: 90.0,
+            cpu_temp_threshold_c: 90.0,
             gpu_temp_threshold_c: 85.0,
             board_temp_threshold_c: 80.0,
             eventlog_correlation: true,
@@ -167,6 +180,8 @@ impl Default for AgentConfig {
             flight_recorder_auto_save_stall_ms: Some(500),
             save_buffer_hotkey: "Ctrl+Alt+S".to_string(),
             bookmark_hotkey: "Ctrl+Alt+B".to_string(),
+            etw_fps_enabled: true,
+            frametime_spike_threshold_ms: 50.0,
         }
     }
 }

@@ -19,6 +19,8 @@ const MIGRATED_METRICS_COLUMNS: &[&str] = &[
     "cpu_perf_pct",
     "cpu_perf_limit_pct",
     "cpu_perf_limit_flags",
+    "fps",
+    "frametime_p99_ms",
 ];
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -213,6 +215,14 @@ pub struct MetricSample {
     /// `None` where the counters aren't available, and for older samples.
     #[serde(default)]
     pub cpu_perf: Option<CpuPerf>,
+    /// Live foreground FPS from passive ETW Present tracking (`None` when
+    /// unavailable, disabled, or no active 3D app is presenting).
+    #[serde(default)]
+    pub fps: Option<f32>,
+    /// 99th-percentile frametime (ms) over this sample interval ("1% low"
+    /// frametime; `1000.0 / frametime_p99_ms` = 1% low FPS).
+    #[serde(default)]
+    pub frametime_p99_ms: Option<f32>,
     pub top_processes: Vec<ProcessSample>,
 }
 
@@ -466,6 +476,8 @@ impl Store {
         self.ensure_column("metrics", "cpu_perf_pct", "REAL")?;
         self.ensure_column("metrics", "cpu_perf_limit_pct", "REAL")?;
         self.ensure_column("metrics", "cpu_perf_limit_flags", "INTEGER")?;
+        self.ensure_column("metrics", "fps", "REAL")?;
+        self.ensure_column("metrics", "frametime_p99_ms", "REAL")?;
 
         Ok(())
     }
@@ -572,9 +584,9 @@ impl Store {
                     disk_read_bps, disk_write_bps, net_rx_bps, net_tx_bps,
                     context_switches_per_sec, page_faults_per_sec, gpu_pct, disk_queue_len,
                     top_processes_json, temps_json, cpu_freq_mhz, cpu_perf_pct,
-                    cpu_perf_limit_pct, cpu_perf_limit_flags
+                    cpu_perf_limit_pct, cpu_perf_limit_flags, fps, frametime_p99_ms
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
-                           ?16, ?17, ?18, ?19, ?20)",
+                           ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
             )?;
             for s in samples {
                 let cpu_per_core_json = serde_json::to_string(&s.cpu_per_core_pct)?;
@@ -602,6 +614,8 @@ impl Store {
                     perf.map(|p| p.perf_pct),
                     perf.map(|p| p.limit_pct),
                     perf.map(|p| p.limit_flags),
+                    s.fps,
+                    s.frametime_p99_ms,
                 ])?;
             }
         }
@@ -716,7 +730,7 @@ impl Store {
                     disk_write_bps, net_rx_bps, net_tx_bps, context_switches_per_sec,
                     page_faults_per_sec, gpu_pct, disk_queue_len, top_processes_json,
                     temps_json, cpu_freq_mhz, cpu_perf_pct, cpu_perf_limit_pct,
-                    cpu_perf_limit_flags
+                    cpu_perf_limit_flags, fps, frametime_p99_ms
              FROM metrics WHERE session_id = ?1 AND ts > ?2 ORDER BY ts ASC",
         )?;
         let rows = stmt.query_map(params![session_id, after_ts], |row| {
@@ -735,6 +749,8 @@ impl Store {
                 }
                 _ => None,
             };
+            let fps: Option<f32> = row.get(19)?;
+            let frametime_p99_ms: Option<f32> = row.get(20)?;
             Ok((
                 MetricSample {
                     ts: row.get(0)?,
@@ -752,6 +768,8 @@ impl Store {
                     disk_queue_len: row.get(12)?,
                     temps: Vec::new(),
                     cpu_perf,
+                    fps,
+                    frametime_p99_ms,
                     top_processes: Vec::new(),
                 },
                 cpu_per_core_json,
@@ -1199,6 +1217,8 @@ mod tests {
             disk_queue_len: Some(1.5),
             temps: Vec::new(),
             cpu_perf: None,
+            fps: None,
+            frametime_p99_ms: None,
             top_processes: vec![ProcessSample {
                 pid: 42,
                 name: "example.exe".into(),
@@ -1325,6 +1345,8 @@ mod tests {
             disk_queue_len: None,
             temps: Vec::new(),
             cpu_perf: None,
+            fps: None,
+            frametime_p99_ms: None,
             top_processes: Vec::new(),
         };
         store
@@ -1406,6 +1428,8 @@ mod tests {
             disk_queue_len: None,
             temps: Vec::new(),
             cpu_perf: None,
+            fps: None,
+            frametime_p99_ms: None,
             top_processes: Vec::new(),
         };
         assert_eq!(s.mem_total_mb(), 64_000.0);
@@ -1533,6 +1557,8 @@ mod tests {
             disk_queue_len: None,
             temps: Vec::new(),
             cpu_perf: None,
+            fps: None,
+            frametime_p99_ms: None,
             top_processes: Vec::new(),
         }
     }
@@ -1876,6 +1902,8 @@ mod tests {
             disk_queue_len: None,
             temps: Vec::new(),
             cpu_perf: None,
+            fps: None,
+            frametime_p99_ms: None,
             top_processes: Vec::new(),
         };
         store.insert_metrics_batch(id, &[sample]).unwrap();

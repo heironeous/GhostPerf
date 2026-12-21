@@ -4,12 +4,15 @@
 //! using PDH perf counters) and Linux (`/proc`, used only so this crate
 //! builds and is smoke-testable in a non-Windows dev environment).
 
+mod cpu_temp;
 #[cfg(not(any(target_os = "windows", target_os = "linux")))]
 mod generic_impl;
 mod gpu;
 #[cfg(target_os = "linux")]
 mod linux_impl;
 mod thermal;
+#[cfg(target_os = "windows")]
+mod windows_cpu_temp;
 #[cfg(target_os = "windows")]
 mod windows_gpu;
 #[cfg(target_os = "windows")]

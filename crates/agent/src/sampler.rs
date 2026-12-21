@@ -6,6 +6,7 @@ use sysinfo::{
     CpuRefreshKind, MemoryRefreshKind, Networks, ProcessRefreshKind, RefreshKind, System,
 };
 
+use crate::fps::FpsTracker;
 use crate::platform::PlatformCounters;
 
 /// Owns the sysinfo handles and the previous-tick state needed to turn
@@ -14,6 +15,7 @@ pub struct Sampler {
     sys: System,
     networks: Networks,
     platform: PlatformCounters,
+    fps: FpsTracker,
     top_n: usize,
     last_tick: Instant,
 }
@@ -30,7 +32,7 @@ fn process_refresh_kind() -> ProcessRefreshKind {
 }
 
 impl Sampler {
-    pub fn new(top_n: usize) -> Self {
+    pub fn new(top_n: usize, etw_fps_enabled: bool) -> Self {
         let sys = System::new_with_specifics(
             RefreshKind::new()
                 .with_cpu(CpuRefreshKind::new().with_cpu_usage())
@@ -42,6 +44,7 @@ impl Sampler {
             sys,
             networks,
             platform: PlatformCounters::new(),
+            fps: FpsTracker::new(etw_fps_enabled),
             top_n,
             last_tick: Instant::now(),
         }
@@ -51,6 +54,10 @@ impl Sampler {
     /// a `reload` can change mid-session).
     pub fn set_top_n(&mut self, top_n: usize) {
         self.top_n = top_n;
+    }
+
+    pub fn set_etw_fps_enabled(&mut self, enabled: bool) {
+        self.fps.set_enabled(enabled);
     }
 
     /// Resets every rate baseline to now and discards the result: sysinfo's
@@ -120,6 +127,8 @@ impl Sampler {
             p.thread_count = self.platform.thread_count(p.pid);
         }
 
+        let frame_summary = self.fps.take_summary(elapsed_secs);
+
         MetricSample {
             ts: ts_millis,
             cpu_pct,
@@ -136,6 +145,8 @@ impl Sampler {
             disk_queue_len: sys_counters.disk_queue_len,
             temps: sys_counters.temps,
             cpu_perf: sys_counters.cpu_perf,
+            fps: frame_summary.map(|f| f.fps),
+            frametime_p99_ms: frame_summary.map(|f| f.frametime_p99_ms),
             top_processes: process_samples,
         }
     }
@@ -243,7 +254,7 @@ mod tests {
 
     #[test]
     fn sampler_populates_process_names_and_metrics_with_narrow_refresh() {
-        let mut sampler = Sampler::new(5);
+        let mut sampler = Sampler::new(5, false);
         sampler.prime();
         let sample = sampler.sample(1_000);
         assert!(!sample.cpu_per_core_pct.is_empty());

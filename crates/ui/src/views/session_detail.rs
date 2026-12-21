@@ -10,8 +10,8 @@ use crate::chart_data::{buckets_for_width, downsample_visible, ChartData, Series
 use crate::data::Db;
 use crate::export;
 use crate::format::{
-    format_celsius, format_datetime, format_duration, format_mb, format_mhz, format_pct,
-    format_per_sec, format_queue, format_rate, format_wall_time,
+    format_celsius, format_datetime, format_duration, format_fps, format_mb, format_mhz,
+    format_pct, format_per_sec, format_queue, format_rate, format_wall_time,
 };
 use crate::live;
 use crate::process_agg::{aggregate_processes, sort_processes, ProcessAgg, ProcessSort};
@@ -120,6 +120,7 @@ enum ChartKind {
     Disk,
     Network,
     Gpu,
+    Fps,
     CpuSpeed,
     DiskQueue,
     Temperature,
@@ -127,12 +128,13 @@ enum ChartKind {
     PageFaults,
 }
 
-const CHARTS: [ChartKind; 10] = [
+const CHARTS: [ChartKind; 11] = [
     ChartKind::Cpu,
     ChartKind::Memory,
     ChartKind::Disk,
     ChartKind::Network,
     ChartKind::Gpu,
+    ChartKind::Fps,
     ChartKind::CpuSpeed,
     ChartKind::DiskQueue,
     ChartKind::Temperature,
@@ -142,11 +144,11 @@ const CHARTS: [ChartKind; 10] = [
 
 /// Which charts are on, indexed like `CHARTS`. The four that say what the
 /// machine was doing; the others are for digging into a specific question
-/// (GPU, throttling, I/O backing up, heat, scheduler/memory churn) and are a
-/// click away.
-type ShownCharts = [bool; 10];
+/// (GPU, FPS, throttling, I/O backing up, heat, scheduler/memory churn) and
+/// are a click away.
+type ShownCharts = [bool; 11];
 const DEFAULT_SHOWN: ShownCharts = [
-    true, true, true, true, false, false, false, false, false, false,
+    true, true, true, true, false, false, false, false, false, false, false,
 ];
 
 impl ChartKind {
@@ -161,6 +163,7 @@ impl ChartKind {
             ChartKind::Disk => "Disk",
             ChartKind::Network => "Network",
             ChartKind::Gpu => "GPU",
+            ChartKind::Fps => "FPS",
             ChartKind::CpuSpeed => "CPU speed",
             ChartKind::DiskQueue => "Disk queue",
             ChartKind::Temperature => "Temperature",
@@ -176,6 +179,10 @@ impl ChartKind {
             ChartKind::Disk => "Bytes read and written per second, all processes",
             ChartKind::Network => "Bytes received and sent per second, all adapters",
             ChartKind::Gpu => "Peak GPU engine utilization across adapters (as in Task Manager)",
+            ChartKind::Fps => {
+                "Foreground FPS and 1% low FPS captured passively via Windows DXGI ETW (no DLL \
+                 injection)"
+            }
             ChartKind::CpuSpeed => CPU_PERF_HINT,
             ChartKind::DiskQueue => DISK_QUEUE_HINT,
             ChartKind::Temperature => TEMP_HINT,
@@ -199,6 +206,10 @@ impl ChartKind {
             ChartKind::Gpu if data.gpu.is_empty() => Some(
                 "Not recorded: the Windows GPU Engine counter couldn't be read, or this session \
                  predates it.",
+            ),
+            ChartKind::Fps if data.fps.is_empty() => Some(
+                "Not recorded: passive ETW FPS tracking was disabled, lacked Performance Log Users \
+                 permission, or no 3D app was presenting.",
             ),
             ChartKind::CpuSpeed if data.perf.is_empty() => Some(
                 "Not recorded: Windows' processor performance counters couldn't be read, or \
@@ -1775,6 +1786,27 @@ impl DetailView {
                             }),
                     );
                 }
+                ChartKind::Fps => {
+                    chart_header(
+                        ui,
+                        kind,
+                        &[("FPS", theme::ACCENT), ("1% low", theme::SECOND)],
+                        |_| {},
+                    );
+                    watch(chart(kind, format_fps).show(ui, |plot_ui| {
+                        plot_ui.line(main_line(
+                            "FPS",
+                            downsample_visible(&data.fps, visible_x, buckets).into_plot_points(),
+                            false,
+                        ));
+                        plot_ui.line(second_line(
+                            "1% low",
+                            downsample_visible(&data.fps_1pct_low, visible_x, buckets)
+                                .into_plot_points(),
+                        ));
+                        add_events(plot_ui);
+                    }));
+                }
                 ChartKind::CpuSpeed => {
                     chart_header(
                         ui,
@@ -2722,6 +2754,8 @@ mod tests {
             disk_queue_len: None,
             temps: Vec::new(),
             cpu_perf: None,
+            fps: None,
+            frametime_p99_ms: None,
             top_processes: Vec::new(),
         }
     }

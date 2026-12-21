@@ -37,6 +37,7 @@ pub struct LiveSnapshot {
     pub cpu_temp_c: Option<f32>,
     pub gpu_temp_c: Option<f32>,
     pub board_temp_c: Option<f32>,
+    pub fps: Option<f32>,
 }
 
 impl LiveSnapshot {
@@ -49,6 +50,7 @@ impl LiveSnapshot {
             cpu_temp_c: sample.hottest(SensorKind::Cpu),
             gpu_temp_c: sample.hottest(SensorKind::Gpu),
             board_temp_c: sample.hottest(SensorKind::Board),
+            fps: sample.fps,
         }
     }
 }
@@ -169,6 +171,8 @@ mod tests {
             disk_queue_len: None,
             temps: Vec::new(),
             cpu_perf: None,
+            fps: None,
+            frametime_p99_ms: None,
             top_processes: Vec::new(),
         }
     }

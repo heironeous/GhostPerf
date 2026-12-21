@@ -25,10 +25,10 @@ pub struct ThermalWatch {
 
 fn threshold_c(config: &AgentConfig, kind: SensorKind) -> Option<f32> {
     match kind {
+        SensorKind::Cpu => Some(config.cpu_temp_threshold_c),
         SensorKind::Gpu => Some(config.gpu_temp_threshold_c),
         SensorKind::Board => Some(config.board_temp_threshold_c),
-        // No Windows source for CPU temperature yet, so no setting for it.
-        SensorKind::Cpu | SensorKind::Other => None,
+        SensorKind::Other => None,
     }
 }
 
@@ -103,7 +103,7 @@ mod tests {
                 TempReading {
                     sensor: "CPU".into(),
                     kind: SensorKind::Cpu,
-                    celsius: 99.0,
+                    celsius: 65.0,
                 },
             ],
             cpu_perf: Some(CpuPerf {
@@ -112,6 +112,8 @@ mod tests {
                 limit_pct,
                 limit_flags: 0,
             }),
+            fps: None,
+            frametime_p99_ms: None,
             top_processes: Vec::new(),
         }
     }
@@ -147,10 +149,14 @@ mod tests {
     }
 
     #[test]
-    fn cpu_temperatures_have_no_threshold_yet() {
-        // The 99 °C CPU reading in every sample never fires.
+    fn cpu_temperatures_fire_at_cpu_temp_threshold() {
         let mut watch = ThermalWatch::default();
-        assert!(kinds_over(&mut watch, &[sample(1, 30.0, 100.0)]).is_empty());
+        let mut hot_cpu = sample(1, 30.0, 100.0);
+        hot_cpu.temps[1].celsius = 95.0; // above 90 °C default cpu_temp_threshold_c
+        let mut cool_cpu = sample(2, 30.0, 100.0);
+        cool_cpu.temps[1].celsius = 80.0;
+        let events = kinds_over(&mut watch, &[hot_cpu, cool_cpu]);
+        assert_eq!(events, [(1, "temp_spike".to_string())]);
     }
 
     #[test]

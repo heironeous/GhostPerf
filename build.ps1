@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Builds the GhostPerf Cargo workspace (agent, tray, ui, overlay).
 
@@ -15,14 +15,67 @@
     NSIS is installed (`makensis` on PATH or in its default install folder),
     dist\GhostPerf-Setup-<version>.exe (installer\ghostperf.nsi).
     Implies a release build; incompatible with -Debug.
+
+.PARAMETER CertPath
+    Optional path to a PKCS#12 (.pfx) code-signing certificate. When provided
+    (or when -CertThumbprint / env:SIGNTOOL_CERT_SHA1 is set), signs all four
+    release binaries and the NSIS installer with signtool.exe (SHA-256 + RFC 3161
+    timestamp) before packaging.
+
+.PARAMETER CertPassword
+    Optional password for -CertPath (falls back to env:SIGNTOOL_CERT_PASSWORD).
+
+.PARAMETER CertThumbprint
+    Optional SHA-1 thumbprint of a code-signing certificate in the Windows
+    certificate store (falls back to env:SIGNTOOL_CERT_SHA1).
+
+.PARAMETER TimestampUrl
+    RFC 3161 timestamp server URL (default: http://timestamp.digicert.com,
+    overridable via env:SIGNTOOL_TIMESTAMP_URL).
 #>
 param(
     [switch]$Debug,
     [switch]$Test,
-    [switch]$Package
+    [switch]$Package,
+    [string]$CertPath = $env:SIGNTOOL_CERT_PFX,
+    [string]$CertPassword = $env:SIGNTOOL_CERT_PASSWORD,
+    [string]$CertThumbprint = $env:SIGNTOOL_CERT_SHA1,
+    [string]$TimestampUrl = $(if ($env:SIGNTOOL_TIMESTAMP_URL) { $env:SIGNTOOL_TIMESTAMP_URL } else { "http://timestamp.digicert.com" })
 )
 
 $ErrorActionPreference = "Stop"
+
+function Find-SignTool {
+    $cmd = Get-Command signtool -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Path }
+    $kits = "${env:ProgramFiles(x86)}\Windows Kits\10\bin"
+    if (Test-Path $kits) {
+        return Get-ChildItem -Path $kits -Recurse -Filter "signtool.exe" -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match "\\x64\\signtool\.exe$" } |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1 -ExpandProperty FullName
+    }
+    return $null
+}
+
+function Invoke-CodeSign {
+    param([string[]]$Files)
+    if (-not $CertPath -and -not $CertThumbprint) { return }
+    $signtool = Find-SignTool
+    if (-not $signtool) {
+        throw "Code signing requested but signtool.exe was not found on PATH or in Windows Kits."
+    }
+    $args = @("sign", "/fd", "SHA256", "/tr", $TimestampUrl, "/td", "SHA256")
+    if ($CertPath) {
+        $args += @("/f", $CertPath)
+        if ($CertPassword) { $args += @("/p", $CertPassword) }
+    } else {
+        $args += @("/sha1", $CertThumbprint)
+    }
+    Write-Host "Signing $($Files.Count) file(s) with signtool..." -ForegroundColor Cyan
+    & $signtool @args @Files
+    if ($LASTEXITCODE -ne 0) { throw "signtool failed with exit code $LASTEXITCODE" }
+}
 
 $repoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 Push-Location $repoRoot
@@ -76,6 +129,15 @@ try {
         Write-Host ""
         Write-Host "Packaging v$version..." -ForegroundColor Cyan
 
+        # Sign all four release exes before packaging so both the portable zip
+        # and the NSIS installer contain signed binaries.
+        $exePaths = $exeNames | ForEach-Object { Join-Path $outDir $_ }
+        if ($CertPath -or $CertThumbprint) {
+            Invoke-CodeSign -Files $exePaths
+        } else {
+            Write-Host "  (no signing certificate configured; binaries will be unsigned)" -ForegroundColor DarkGray
+        }
+
         # Portable zip: the four exes plus an empty `data` folder, which is
         # the marker crates/agent_config/src/lib.rs's data_dir() checks for
         # — its presence next to the exe is what makes this build portable
@@ -118,7 +180,11 @@ try {
             # code page and mangles any non-ASCII string (see the .nsi).
             & $makensis /INPUTCHARSET UTF8 "/DPRODUCT_VERSION=$version" $nsiPath
             if ($LASTEXITCODE -ne 0) { throw "makensis failed with exit code $LASTEXITCODE" }
-            Write-Host "  $distDir\GhostPerf-Setup-$version.exe" -ForegroundColor Green
+            $installerExe = Join-Path $distDir "GhostPerf-Setup-$version.exe"
+            if ($CertPath -or $CertThumbprint) {
+                Invoke-CodeSign -Files @($installerExe)
+            }
+            Write-Host "  $installerExe" -ForegroundColor Green
         }
         else {
             Write-Warning "makensis not found on PATH or in the default NSIS install folder; skipping the installer. Install NSIS (https://nsis.sourceforge.io/) to produce dist\GhostPerf-Setup-$version.exe too."

@@ -41,6 +41,9 @@ pub struct ChartData {
     pub perf: Vec<PlotPoint>,
     pub perf_freq_mhz: Vec<f32>,
     pub limit: Vec<PlotPoint>,
+    /// Live FPS and 1% low FPS (`1000 / frametime_p99_ms`) from passive ETW.
+    pub fps: Vec<PlotPoint>,
+    pub fps_1pct_low: Vec<PlotPoint>,
     pub temps: TempSeries,
 }
 
@@ -65,6 +68,8 @@ impl ChartData {
             perf: Vec::new(),
             perf_freq_mhz: Vec::new(),
             limit: Vec::new(),
+            fps: Vec::new(),
+            fps_1pct_low: Vec::new(),
             temps: TempSeries::default(),
         };
         data.append(samples);
@@ -113,6 +118,12 @@ impl ChartData {
                 self.perf.push(p(perf.perf_pct as f64));
                 self.perf_freq_mhz.push(perf.freq_mhz);
                 self.limit.push(p(perf.limit_pct as f64));
+            }
+            if let Some(fps) = m.fps {
+                self.fps.push(p(fps as f64));
+            }
+            if let Some(p99_ms) = m.frametime_p99_ms.filter(|&v| v > 0.0) {
+                self.fps_1pct_low.push(p(1000.0 / p99_ms as f64));
             }
             self.temps.push(x, &m.temps);
         }
@@ -290,6 +301,8 @@ mod tests {
             disk_queue_len: None,
             temps: Vec::new(),
             cpu_perf: None,
+            fps: None,
+            frametime_p99_ms: None,
             top_processes: Vec::new(),
         }
     }

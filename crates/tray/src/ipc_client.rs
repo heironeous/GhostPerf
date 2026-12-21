@@ -6,6 +6,7 @@ pub use agent_config::send_command;
 /// Whether the agent is currently recording, from its `status` reply (see
 /// `agent_config::AgentStatus`). Returns `None` if the agent didn't reply at
 /// all (not running / wrong port) rather than guessing a state.
+#[cfg(test)]
 pub fn is_recording(port: u16) -> Option<bool> {
     agent_config::AgentStatus::query(port).map(|s| s.recording)
 }

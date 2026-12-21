@@ -95,7 +95,24 @@ jobs:
         run: cargo fmt --all --check
 
       - name: Build, test and package
-        run: ./build.ps1 -Test -Package
+        env:
+          CODE_SIGN_PFX_BASE64: ${{ secrets.CODE_SIGN_PFX_BASE64 }}
+          SIGNTOOL_CERT_PASSWORD: ${{ secrets.CODE_SIGN_PFX_PASSWORD }}
+          SIGNTOOL_TIMESTAMP_URL: ${{ secrets.CODE_SIGN_TIMESTAMP_URL }}
+        run: |
+          $pfxPath = $null
+          try {
+            if ($env:CODE_SIGN_PFX_BASE64) {
+              $pfxPath = Join-Path $env:RUNNER_TEMP "ghostperf-codesign.pfx"
+              [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:CODE_SIGN_PFX_BASE64))
+              $env:SIGNTOOL_CERT_PFX = $pfxPath
+            }
+            ./build.ps1 -Test -Package
+          } finally {
+            if ($pfxPath -and (Test-Path $pfxPath)) {
+              Remove-Item -Force $pfxPath
+            }
+          }
 
       - name: Collect packages
         id: packages

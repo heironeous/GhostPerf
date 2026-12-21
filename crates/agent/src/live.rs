@@ -18,6 +18,7 @@ pub struct LiveSettings {
     stall_check_interval_ms: AtomicU64,
     stall_threshold_ms: AtomicU64,
     flight_recorder_enabled: AtomicBool,
+    etw_fps_enabled: AtomicBool,
 }
 
 impl LiveSettings {
@@ -28,6 +29,7 @@ impl LiveSettings {
             stall_check_interval_ms: AtomicU64::new(0),
             stall_threshold_ms: AtomicU64::new(0),
             flight_recorder_enabled: AtomicBool::new(false),
+            etw_fps_enabled: AtomicBool::new(false),
         };
         live.apply(config);
         Arc::new(live)
@@ -47,6 +49,8 @@ impl LiveSettings {
             .store(config.stall_threshold_ms, Ordering::Relaxed);
         self.flight_recorder_enabled
             .store(config.flight_recorder_enabled, Ordering::Relaxed);
+        self.etw_fps_enabled
+            .store(config.etw_fps_enabled, Ordering::Relaxed);
     }
 
     pub fn sample_interval(&self) -> Duration {
@@ -59,6 +63,10 @@ impl LiveSettings {
 
     pub fn flight_recorder_enabled(&self) -> bool {
         self.flight_recorder_enabled.load(Ordering::Relaxed)
+    }
+
+    pub fn etw_fps_enabled(&self) -> bool {
+        self.etw_fps_enabled.load(Ordering::Relaxed)
     }
 
     /// `(check_interval, threshold)` for the stall detector.

@@ -259,6 +259,10 @@ impl SessionsView {
                                     action = Some(Action::OpenDetail(id));
                                     ui.close();
                                 }
+                                if ui.button("Compare…").clicked() {
+                                    action = Some(Action::OpenCompare(Some(id), None));
+                                    ui.close();
+                                }
                                 if ui.button("Rename").clicked() {
                                     self.renaming =
                                         Some((id, row.session.label.clone().unwrap_or_default()));

@@ -119,6 +119,8 @@ mod tests {
                 })
                 .unwrap_or_default(),
             cpu_perf: None,
+            fps: None,
+            frametime_p99_ms: None,
             top_processes: Vec::new(),
         }
     }

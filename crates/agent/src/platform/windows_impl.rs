@@ -23,6 +23,7 @@ use storage::{CpuPerf, SensorKind, TempReading};
 
 use super::gpu;
 use super::thermal;
+use super::windows_cpu_temp::CpuTempReader;
 use super::windows_gpu::GpuTemps;
 use super::SystemCounters;
 
@@ -61,6 +62,7 @@ pub struct PlatformCounters {
     /// Performance`, `% Performance Limit`, `Performance Limit Flags`.
     cpu_perf_counters: Option<[PDH_HCOUNTER; 4]>,
     gpu_temps: GpuTemps,
+    cpu_temps: CpuTempReader,
     /// Refreshed once per `sample_system` call via a single toolhelp
     /// snapshot, so per-process `thread_count` lookups are free instead of
     /// costing a syscall per process.
@@ -135,6 +137,7 @@ impl PlatformCounters {
                 thermal_zone_counter,
                 cpu_perf_counters,
                 gpu_temps: GpuTemps::new(),
+                cpu_temps: CpuTempReader::new(),
                 thread_cache: HashMap::new(),
             }
         }
@@ -154,6 +157,7 @@ impl PlatformCounters {
             .map(|v| v as f32);
 
         let mut temps = self.gpu_temps.read();
+        temps.extend(self.cpu_temps.read());
         temps.extend(self.read_thermal_zones());
         let cpu_perf = self.read_cpu_perf();
 

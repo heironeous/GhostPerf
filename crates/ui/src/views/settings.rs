@@ -181,6 +181,17 @@ impl SettingsView {
                     );
                     ui.end_row();
 
+                    ui.label("CPU temperature threshold (°C)")
+                        .on_hover_text(
+                            "Used when a safe user-mode source (HWiNFO64 shared memory or \
+                             LibreHardwareMonitor WMI) provides CPU die temperature",
+                        );
+                    ui.add(
+                        egui::DragValue::new(&mut self.config.cpu_temp_threshold_c)
+                            .range(30.0..=120.0),
+                    );
+                    ui.end_row();
+
                     ui.label("GPU temperature threshold (°C)");
                     ui.add(
                         egui::DragValue::new(&mut self.config.gpu_temp_threshold_c)
@@ -198,6 +209,23 @@ impl SettingsView {
 
                     ui.label("Windows Event Log correlation");
                     ui.checkbox(&mut self.config.eventlog_correlation, "enabled");
+                    ui.end_row();
+
+                    ui.label("Passive ETW FPS tracking")
+                        .on_hover_text(
+                            "Observes Windows DXGI Present events without DLL injection. Requires \
+                             membership in Performance Log Users or running elevated.",
+                        );
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut self.config.etw_fps_enabled, "enabled");
+                        ui.label(theme::caption("spike ≥"));
+                        ui.add_enabled(
+                            self.config.etw_fps_enabled,
+                            egui::DragValue::new(&mut self.config.frametime_spike_threshold_ms)
+                                .range(16.0..=1_000.0)
+                                .suffix(" ms"),
+                        );
+                    });
                     ui.end_row();
 
                     ui.label("Flight Recorder (in-memory ring buffer)")

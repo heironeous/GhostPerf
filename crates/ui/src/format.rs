@@ -117,6 +117,10 @@ pub fn format_pct(pct: f64) -> String {
     format!("{pct:.0}%")
 }
 
+pub fn format_fps(fps: f64) -> String {
+    format!("{fps:.0} fps")
+}
+
 /// A temperature as a chart label or table cell: `85 °C`. Whole degrees:
 /// sensors report tenths at best, and the grid's 10/20 °C steps label
 /// cleanly.

@@ -197,13 +197,14 @@ fn dispatch(line: &str, core_tx: &Sender<CoreMsg>, telemetry: &Telemetry) -> Str
                         |v: Option<f32>| v.map_or_else(|| "-".to_string(), |v| format!("{v:.1}"));
                     format!(
                         "OK cpu_pct={:.1} mem_used_pct={} gpu_pct={} cpu_temp_c={} gpu_temp_c={} \
-                         board_temp_c={} age_ms={} ts={}",
+                         board_temp_c={} fps={} age_ms={} ts={}",
                         s.cpu_pct,
                         opt(s.mem_used_pct),
                         opt(s.gpu_pct),
                         opt(s.cpu_temp_c),
                         opt(s.gpu_temp_c),
                         opt(s.board_temp_c),
+                        opt(s.fps),
                         (now_millis() - s.ts).max(0),
                         s.ts
                     )
@@ -297,6 +298,8 @@ mod tests {
             disk_queue_len: None,
             temps: Vec::new(),
             cpu_perf: None,
+            fps: None,
+            frametime_p99_ms: None,
             top_processes: Vec::new(),
         }
     }
@@ -370,7 +373,7 @@ mod tests {
         publish(&telemetry, s);
         let reply = dispatch("live", &core_tx, &telemetry);
         assert!(
-            reply.contains(" cpu_temp_c=- gpu_temp_c=71.5 board_temp_c=27.9 age_ms="),
+            reply.contains(" cpu_temp_c=- gpu_temp_c=71.5 board_temp_c=27.9 fps=- age_ms="),
             "{reply}"
         );
     }
