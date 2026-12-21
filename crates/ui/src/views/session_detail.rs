@@ -1430,19 +1430,34 @@ impl DetailView {
                     }
                 }
             }
-            // What the vertical lines on the charts are, for the kinds this
-            // session has.
-            let counts = event_counts(self.all_events());
-            if !counts.is_empty() {
-                ui.add_space(10.0);
-                for (kind, _) in &counts {
-                    // One group, so a wrap can't split the mark from its name.
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        ui.label(RichText::new("┃").color(event_color(kind)));
-                        ui.label(theme::caption(event_label(kind)));
-                    });
-                }
+        });
+        // Event key + view controls on their own row so nested horizontal
+        // groups can never push the chart card wider than the window.
+        let counts = event_counts(self.all_events());
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            for (kind, _) in &counts {
+                let mut job = egui::text::LayoutJob::default();
+                job.append(
+                    "┃ ",
+                    0.0,
+                    egui::TextFormat {
+                        font_id: egui::FontId::proportional(12.0),
+                        color: event_color(kind),
+                        ..Default::default()
+                    },
+                );
+                job.append(
+                    &event_label(kind),
+                    0.0,
+                    egui::TextFormat {
+                        font_id: egui::FontId::proportional(11.5),
+                        color: theme::MUTED,
+                        ..Default::default()
+                    },
+                );
+                ui.add(egui::Label::new(job).extend());
             }
             let trailing = Trailing::new(ui, "chart-view-controls");
             if !trailing.fits(ui) {
