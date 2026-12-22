@@ -381,9 +381,11 @@ retention_days = 30
         ));
         let _ = std::fs::remove_file(&path);
 
-        let mut cfg = AgentConfig::default();
-        cfg.sample_interval_ms = 2500;
-        cfg.retention_days = 7;
+        let cfg = AgentConfig {
+            sample_interval_ms: 2500,
+            retention_days: 7,
+            ..AgentConfig::default()
+        };
         cfg.save(&path).unwrap();
 
         let loaded = AgentConfig::load_or_default(&path).unwrap();

@@ -52,6 +52,14 @@ impl FlightRingBuffer {
         }
     }
 
+    /// Re-applies `window_minutes` against the newest retained sample (used
+    /// when `reload` shrinks `flight_recorder_minutes`).
+    pub fn prune_to_latest(&mut self, window_minutes: u32) {
+        if let Some(newest_ts) = self.samples.back().map(|s| s.ts) {
+            self.prune(newest_ts, window_minutes);
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.samples.is_empty()
     }

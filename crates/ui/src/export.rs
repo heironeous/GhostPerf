@@ -66,6 +66,8 @@ pub fn export_csv(metrics: &[MetricSample], writer: impl Write) -> anyhow::Resul
         "cpu_perf_pct",
         "cpu_perf_limit_pct",
         "cpu_perf_limit_flags",
+        "fps",
+        "frametime_p99_ms",
         "temps",
         "top_processes",
     ])?;
@@ -90,6 +92,9 @@ pub fn export_csv(metrics: &[MetricSample], writer: impl Write) -> anyhow::Resul
             opt(perf.map(|p| p.perf_pct.to_string())),
             opt(perf.map(|p| p.limit_pct.to_string())),
             opt(perf.map(|p| p.limit_flags.to_string())),
+            m.fps.map_or_else(String::new, |v| v.to_string()),
+            m.frametime_p99_ms
+                .map_or_else(String::new, |v| v.to_string()),
             serde_json::to_string(&m.temps)?,
             serde_json::to_string(&m.top_processes)?,
         ])?;
@@ -172,6 +177,8 @@ mod tests {
             kind: storage::SensorKind::Gpu,
             celsius: 61.5,
         }];
+        m.fps = Some(144.0);
+        m.frametime_p99_ms = Some(9.2);
         let mut buf = Vec::new();
         export_csv(&[m, sample()], &mut buf).unwrap();
         let mut rows = csv::Reader::from_reader(buf.as_slice());
@@ -180,12 +187,16 @@ mod tests {
         let records: Vec<_> = rows.records().map(|r| r.unwrap()).collect();
         assert_eq!(&records[0][col("cpu_freq_mhz")], "3850.5");
         assert_eq!(&records[0][col("cpu_perf_limit_flags")], "0");
+        assert_eq!(&records[0][col("fps")], "144");
+        assert_eq!(&records[0][col("frametime_p99_ms")], "9.2");
         assert_eq!(
             &records[0][col("temps")],
             r#"[{"sensor":"GPU","kind":"gpu","celsius":61.5}]"#
         );
         // A sample without them: empty fields and an empty list.
         assert_eq!(&records[1][col("cpu_perf_pct")], "");
+        assert_eq!(&records[1][col("fps")], "");
+        assert_eq!(&records[1][col("frametime_p99_ms")], "");
         assert_eq!(&records[1][col("temps")], "[]");
     }
 

@@ -10,10 +10,10 @@ use crate::views::trailing::Trailing;
 use crate::views::{compare, session_detail, session_list, settings};
 
 pub enum View {
-    Sessions(session_list::SessionsView),
+    Sessions(Box<session_list::SessionsView>),
     Detail(Box<session_detail::DetailView>),
     Compare(Box<compare::CompareView>),
-    Settings(settings::SettingsView),
+    Settings(Box<settings::SettingsView>),
 }
 
 /// What a view asked the shell to do after handling a frame's input —
@@ -43,8 +43,8 @@ impl GhostPerfApp {
             Err(e) => (None, Some(format!("{e:#}"))),
         };
         let view = match &db {
-            Some(db) => View::Sessions(session_list::SessionsView::new(db)),
-            None => View::Sessions(session_list::SessionsView::empty()),
+            Some(db) => View::Sessions(Box::new(session_list::SessionsView::new(db))),
+            None => View::Sessions(Box::new(session_list::SessionsView::empty())),
         };
         let mut app = Self {
             db,
@@ -97,13 +97,13 @@ impl GhostPerfApp {
                 }
             }
             Action::OpenSettings => {
-                self.view = View::Settings(settings::SettingsView::load());
+                self.view = View::Settings(Box::new(settings::SettingsView::load()));
             }
             Action::BackToSessions => {
-                self.view = View::Sessions(match &self.db {
+                self.view = View::Sessions(Box::new(match &self.db {
                     Some(db) => session_list::SessionsView::new(db),
                     None => session_list::SessionsView::empty(),
-                });
+                }));
             }
         }
     }
@@ -118,6 +118,7 @@ impl GhostPerfApp {
             Some(AgentStatus {
                 recording: true,
                 session_id,
+                flight_recorder,
                 ..
             }) => {
                 if let Some(id) = session_id {
@@ -138,12 +139,13 @@ impl GhostPerfApp {
                             recording: false,
                             session_id: None,
                             started_at: None,
+                            flight_recorder,
                         }),
                         Err(e) => self.record_error = Some(e),
                     }
                 }
             }
-            Some(_) => {
+            Some(st) => {
                 if ui.button("Start recording").clicked() {
                     match self.send_to_agent("start").map(|r| started_session_id(&r)) {
                         Ok(Some(id)) => {
@@ -151,6 +153,7 @@ impl GhostPerfApp {
                                 recording: true,
                                 session_id: Some(id),
                                 started_at: None,
+                                flight_recorder: st.flight_recorder,
                             });
                             action = Some(Action::OpenDetail(id));
                         }
@@ -281,7 +284,7 @@ impl eframe::App for GhostPerfApp {
                     }
                     View::Settings(v) => {
                         link.watch(None);
-                        v.ui(ui)
+                        v.ui(ui, link)
                     }
                 }).inner)
                 .inner;

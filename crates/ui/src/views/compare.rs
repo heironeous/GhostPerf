@@ -209,6 +209,7 @@ struct LoadedSide {
 
 pub struct CompareView {
     sessions: Vec<Session>,
+    seen_version: Option<i64>,
     id_a: Option<i64>,
     id_b: Option<i64>,
     side_a: Option<LoadedSide>,
@@ -220,6 +221,7 @@ pub struct CompareView {
 
 impl CompareView {
     pub fn load(db: &Db, initial_a: Option<i64>, initial_b: Option<i64>) -> Self {
+        let seen_version = db.data_version().ok();
         let sessions: Vec<Session> = db
             .list_session_rows()
             .map(|rows| rows.into_iter().map(|r| r.session).collect())
@@ -236,6 +238,7 @@ impl CompareView {
 
         let mut view = Self {
             sessions,
+            seen_version,
             id_a,
             id_b,
             side_a: None,
@@ -246,6 +249,35 @@ impl CompareView {
         };
         view.reload_pair(db);
         view
+    }
+
+    fn refresh_sessions_if_changed(&mut self, db: &Db) {
+        let ver = db.data_version().ok();
+        if ver == self.seen_version {
+            return;
+        }
+        self.seen_version = ver;
+        if let Ok(rows) = db.list_session_rows() {
+            self.sessions = rows.into_iter().map(|r| r.session).collect();
+            if self
+                .id_a
+                .is_some_and(|id| !self.sessions.iter().any(|s| s.id == id))
+            {
+                self.id_a = self.sessions.get(1).or(self.sessions.first()).map(|s| s.id);
+            }
+            if self
+                .id_b
+                .is_some_and(|id| !self.sessions.iter().any(|s| s.id == id))
+            {
+                self.id_b = self
+                    .sessions
+                    .iter()
+                    .find(|s| Some(s.id) != self.id_a)
+                    .map(|s| s.id)
+                    .or(self.id_a);
+            }
+            self.reload_pair(db);
+        }
     }
 
     fn load_one(db: &Db, id: i64) -> anyhow::Result<Option<LoadedSide>> {
@@ -292,6 +324,7 @@ impl CompareView {
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui, db: &Db) -> Option<Action> {
+        self.refresh_sessions_if_changed(db);
         let mut action = None;
         ui.horizontal(|ui| {
             if ui
@@ -362,6 +395,27 @@ impl CompareView {
         let (Some(a), Some(b)) = (&self.side_a, &self.side_b) else {
             return action;
         };
+
+        if let (Some(ha), Some(hb)) = (
+            a.session
+                .host_info
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            b.session
+                .host_info
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        ) {
+            if ha != hb {
+                ui.add_space(6.0);
+                ui.colored_label(
+                    theme::WARN,
+                    format!("Note: hardware/OS differs between sessions.\nA: {ha}\nB: {hb}"),
+                );
+            }
+        }
 
         ui.add_space(10.0);
 
@@ -574,8 +628,9 @@ fn dist_rows(
     fmt: fn(f64) -> String,
     higher_is_better: bool,
 ) {
-    let entries: [(&str, Option<f64>, Option<f64>); 3] = [
+    let entries: [(&str, Option<f64>, Option<f64>); 4] = [
         ("avg", a.as_ref().map(|d| d.avg), b.as_ref().map(|d| d.avg)),
+        ("p50", a.as_ref().map(|d| d.p50), b.as_ref().map(|d| d.p50)),
         ("p95", a.as_ref().map(|d| d.p95), b.as_ref().map(|d| d.p95)),
         ("max", a.as_ref().map(|d| d.max), b.as_ref().map(|d| d.max)),
     ];
@@ -588,6 +643,19 @@ fn dist_rows(
             fmt,
             higher_is_better,
         );
+    }
+}
+
+/// Formats a signed delta via `fmt`, avoiding `-0%` / `-0 fps` when a tiny
+/// negative value rounds to zero.
+fn format_signed_delta(delta: f64, fmt: fn(f64) -> String) -> String {
+    let raw = fmt(delta);
+    if raw.starts_with("-0") && raw[2..].chars().all(|c| !c.is_ascii_digit() || c == '0') {
+        raw[1..].to_string()
+    } else if delta > 0.0 && !raw.starts_with('+') {
+        format!("+{raw}")
+    } else {
+        raw
     }
 }
 
@@ -605,8 +673,7 @@ fn scalar_row(
     match (va, vb) {
         (Some(a), Some(b)) => {
             let d = b - a;
-            let sign = if d > 0.0 { "+" } else { "" };
-            let text = format!("{sign}{}", fmt(d));
+            let text = format_signed_delta(d, fmt);
             let band = a.abs().max(1.0) * 0.02;
             ui.label(RichText::new(text).color(delta_color(d, band, higher_is_better)));
         }
@@ -727,5 +794,13 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].delta_cpu(), 25.0);
         assert_eq!(rows[0].delta_mem_mb(), 1200.0);
+    }
+
+    #[test]
+    fn signed_delta_avoids_negative_zero() {
+        assert_eq!(format_signed_delta(-0.2, format_pct), "0%");
+        assert_eq!(format_signed_delta(-0.2, format_fps), "0 fps");
+        assert_eq!(format_signed_delta(5.0, format_pct), "+5%");
+        assert_eq!(format_signed_delta(-5.0, format_pct), "-5%");
     }
 }

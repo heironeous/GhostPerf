@@ -16,13 +16,15 @@
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-use agent_config::AgentStatus;
+use agent_config::{AgentStatus, OverlayStatus};
 use storage::PendingData;
 
 #[derive(Default)]
 struct Shared {
     /// `None` while the agent isn't answering.
     status: Option<AgentStatus>,
+    /// `None` while the overlay isn't answering on `overlay.port`.
+    overlay_status: Option<OverlayStatus>,
     /// `(session_id, newest ts the view has)` of the session to fetch
     /// `tail` for, set by the view every frame.
     watch: Option<(i64, i64)>,
@@ -56,6 +58,18 @@ impl AgentLink {
     /// The agent's last `status`, `None` while it isn't answering.
     pub fn status(&self) -> Option<AgentStatus> {
         self.lock().status
+    }
+
+    /// The overlay's last `status` from `overlay.port`, polled off the UI
+    /// thread so a stale port file never stalls rendering.
+    pub fn overlay_status(&self) -> Option<OverlayStatus> {
+        self.lock().overlay_status
+    }
+
+    /// Optimistically updates the cached overlay status right after Settings
+    /// toggles edit mode or stops the overlay.
+    pub fn assume_overlay(&self, status: Option<OverlayStatus>) {
+        self.lock().overlay_status = status;
     }
 
     /// Replaces the last status with what a command the UI just sent
@@ -96,10 +110,12 @@ impl AgentLink {
 
 fn poll_loop(shared: Weak<Mutex<Shared>>, ctx: egui::Context) {
     let port_file = agent_config::port_file_path();
+    let overlay_port_file = agent_config::overlay_port_file_path();
     // The newest sample the agent has said it took, for `live <after_ts>`.
     let mut last_sample_ts = 0;
     // Whether the last status said the watched session is recording.
     let mut following = false;
+    let mut last_overlay_poll = Instant::now() - Duration::from_secs(10);
     loop {
         let Some(strong) = shared.upgrade() else {
             return; // the UI is gone
@@ -141,12 +157,23 @@ fn poll_loop(shared: Weak<Mutex<Shared>>, ctx: egui::Context) {
             _ => None,
         };
 
+        let overlay_polled = if last_overlay_poll.elapsed() >= Duration::from_secs(1) {
+            last_overlay_poll = Instant::now();
+            Some(agent_config::read_port_file(&overlay_port_file).and_then(OverlayStatus::query))
+        } else {
+            None
+        };
+
         let Some(strong) = shared.upgrade() else {
             return;
         };
         let mut s = strong.lock().unwrap_or_else(|e| e.into_inner());
         let mut changed = s.status != status;
         s.status = status;
+        if let Some(ov) = overlay_polled {
+            changed |= s.overlay_status != ov;
+            s.overlay_status = ov;
+        }
         if let Some((requested, tail)) = tail {
             // Dropped if the view moved on to another session meanwhile.
             if s.watch.map(|(id, _)| id) == tail.session_id {

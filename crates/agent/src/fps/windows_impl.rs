@@ -20,9 +20,10 @@ use windows::Win32::System::Diagnostics::Etw::{
     PROCESS_TRACE_MODE_EVENT_RECORD, PROCESS_TRACE_MODE_REAL_TIME, TRACE_LEVEL_INFORMATION,
     WNODE_FLAG_TRACED_GUID,
 };
+use windows::Win32::System::Performance::QueryPerformanceFrequency;
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
-use super::stats::{summarize_presents, FrameSummary};
+use super::stats::{qpc_to_ms, summarize_presents, FrameSummary};
 
 const SESSION_NAME: &str = "GhostPerf-ETW-FPS";
 
@@ -40,7 +41,21 @@ fn wide(s: &str) -> Vec<u16> {
 struct SharedState {
     presents: Mutex<HashMap<u32, Vec<f64>>>,
     origin: Instant,
+    /// `QueryPerformanceFrequency` ticks/sec, used to convert ETW's QPC
+    /// `EventHeader.TimeStamp` into real presentation milliseconds instead of
+    /// callback batch-delivery time.
+    qpc_freq: i64,
     running: AtomicBool,
+}
+
+fn query_qpc_freq() -> i64 {
+    let mut freq: i64 = 0;
+    unsafe {
+        if QueryPerformanceFrequency(&mut freq).is_ok() && freq > 0 {
+            return freq;
+        }
+    }
+    0
 }
 
 pub struct FpsTracker {
@@ -59,6 +74,7 @@ impl FpsTracker {
             shared: Arc::new(SharedState {
                 presents: Mutex::new(HashMap::new()),
                 origin: Instant::now(),
+                qpc_freq: query_qpc_freq(),
                 running: AtomicBool::new(false),
             }),
             session_handle: 0,
@@ -119,6 +135,9 @@ impl FpsTracker {
             props.BufferSize = 64; // 64 KiB buffers
             props.MinimumBuffers = 2;
             props.MaximumBuffers = 8;
+            // Flush real-time buffers every 1 second so FPS updates smoothly
+            // instead of waiting ~10+ s for a 64 KiB buffer to fill.
+            props.FlushTimer = 1;
 
             let name_w = wide(SESSION_NAME);
             let mut session = CONTROLTRACE_HANDLE::default();
@@ -190,7 +209,7 @@ impl FpsTracker {
             let shared_for_thread = self.shared.clone();
             let trace_val = trace.Value;
             let shared_addr = shared_ptr as usize;
-            std::thread::Builder::new()
+            if let Err(e) = std::thread::Builder::new()
                 .name("etw-fps".into())
                 .spawn(move || {
                     let handles = [PROCESSTRACE_HANDLE { Value: trace_val }];
@@ -199,7 +218,15 @@ impl FpsTracker {
                     // Balance the `Arc::into_raw` stored in `logfile.Context`.
                     let _ = Arc::from_raw(shared_addr as *const SharedState);
                 })
-                .ok();
+            {
+                log::warn!("passive ETW FPS: failed to spawn consumer thread: {e}");
+                self.shared.running.store(false, Ordering::Relaxed);
+                let _ = CloseTrace(trace);
+                stop_named_session();
+                self.session_handle = 0;
+                self.trace_handle = u64::MAX;
+                let _ = Arc::from_raw(shared_ptr as *const SharedState);
+            }
         }
     }
 
@@ -249,7 +276,12 @@ unsafe extern "system" fn on_event_record(record: *mut EVENT_RECORD) {
     if pid <= 4 {
         return;
     }
-    let ts_ms = shared.origin.elapsed().as_secs_f64() * 1000.0;
+    // Use the kernel QPC timestamp captured when Present actually occurred
+    // (ClientContext = 1). ETW delivers real-time buffers in batches, so using
+    // callback wall time would collapse whole batches into sub-ms bursts and
+    // corrupt frametime p99.
+    let ts_ms = qpc_to_ms(rec.EventHeader.TimeStamp, shared.qpc_freq)
+        .unwrap_or_else(|| shared.origin.elapsed().as_secs_f64() * 1000.0);
     if let Ok(mut map) = shared.presents.lock() {
         let entry = map.entry(pid).or_default();
         // Bound per-PID buffer if nobody drains it for a while.

@@ -84,32 +84,37 @@ pub fn send_command(port: u16, command: &str) -> anyhow::Result<String> {
 }
 
 /// The agent's reply to `status`, e.g.
-/// `OK recording=true session_id=3 started_at=1794916800000 buffered=2`.
-/// Parsed here so the tray (its icon) and the UI (its Start/Stop controls and
-/// the live session view, Phase 7) read it the same way.
+/// `OK recording=true session_id=3 started_at=1794916800000 buffered=2 flight_recorder=false`.
+/// Parsed here so the tray (its icon/menu) and the UI (its Start/Stop controls
+/// and the live session view, Phase 7) read it the same way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AgentStatus {
     pub recording: bool,
     /// The recording session, `None` when nothing is recording.
     pub session_id: Option<i64>,
     pub started_at: Option<i64>,
+    /// Whether Flight Recorder mode is enabled on the agent (defaults to
+    /// `false` for older agents that don't emit this field).
+    pub flight_recorder: bool,
 }
 
 impl AgentStatus {
     /// `None` for anything but an `OK` reply with a `recording=` field. The
-    /// other fields read as `None` when they're `-` or missing.
+    /// other fields read as `None`/`false` when they're `-` or missing.
     pub fn parse(reply: &str) -> Option<Self> {
         let mut fields = reply.split_whitespace();
         if fields.next() != Some("OK") {
             return None;
         }
-        let (mut recording, mut session_id, mut started_at) = (None, None, None);
+        let (mut recording, mut session_id, mut started_at, mut flight_recorder) =
+            (None, None, None, false);
         for field in fields {
             if let Some((key, value)) = field.split_once('=') {
                 match key {
                     "recording" => recording = value.parse().ok(),
                     "session_id" => session_id = value.parse().ok(),
                     "started_at" => started_at = value.parse().ok(),
+                    "flight_recorder" => flight_recorder = value.parse().unwrap_or(false),
                     _ => {}
                 }
             }
@@ -118,6 +123,7 @@ impl AgentStatus {
             recording: recording?,
             session_id,
             started_at,
+            flight_recorder,
         })
     }
 
@@ -166,14 +172,18 @@ mod tests {
                 recording: true,
                 session_id: Some(3),
                 started_at: Some(1000),
+                flight_recorder: false,
             })
         );
         assert_eq!(
-            AgentStatus::parse("OK recording=false session_id=- started_at=- buffered=0"),
+            AgentStatus::parse(
+                "OK recording=false session_id=- started_at=- buffered=0 flight_recorder=true"
+            ),
             Some(AgentStatus {
                 recording: false,
                 session_id: None,
                 started_at: None,
+                flight_recorder: true,
             })
         );
         assert_eq!(AgentStatus::parse("ERR agent core unavailable"), None);

@@ -109,7 +109,7 @@ impl Sampler {
         let mut process_samples = select_top_processes(process_samples, self.top_n);
 
         let (mut net_rx, mut net_tx) = (0u64, 0u64);
-        for (_iface, data) in self.networks.iter() {
+        for data in self.networks.values() {
             net_rx += data.received();
             net_tx += data.transmitted();
         }

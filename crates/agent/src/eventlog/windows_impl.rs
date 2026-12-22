@@ -64,7 +64,7 @@ fn correlate_channel(
             None,
             PCWSTR(channel_wide.as_ptr()),
             PCWSTR(query_str.as_ptr()),
-            (EvtQueryChannelPath.0 | EvtQueryReverseDirection.0) as u32,
+            EvtQueryChannelPath.0 | EvtQueryReverseDirection.0,
         ) {
             Ok(h) => h,
             // Channel may not exist on this machine (e.g. no "Application"

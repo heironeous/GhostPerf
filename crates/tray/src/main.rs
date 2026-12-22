@@ -23,6 +23,110 @@ use tao::event_loop::{ControlFlow, EventLoopBuilder};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{MouseButton, TrayIconBuilder, TrayIconEvent};
 
+/// Tracks the tray's registered global hotkeys so editing `agent.toml` in
+/// Settings rebinds them live without requiring a tray restart.
+struct TrayHotkeys {
+    manager: Option<GlobalHotKeyManager>,
+    save_spec: String,
+    save_hk: Option<HotKey>,
+    bookmark_spec: String,
+    bookmark_hk: Option<HotKey>,
+    config_mtime: Option<SystemTime>,
+}
+
+impl TrayHotkeys {
+    fn init(config_path: &std::path::Path, cfg: &AgentConfig) -> Self {
+        let manager = GlobalHotKeyManager::new()
+            .inspect_err(|e| log::warn!("couldn't create tray global hotkey manager: {e}"))
+            .ok();
+        let mut hks = Self {
+            manager,
+            save_spec: String::new(),
+            save_hk: None,
+            bookmark_spec: String::new(),
+            bookmark_hk: None,
+            config_mtime: file_mtime(config_path),
+        };
+        hks.apply(&cfg.save_buffer_hotkey, &cfg.bookmark_hotkey);
+        hks
+    }
+
+    fn reload_if_changed(&mut self, config_path: &std::path::Path) {
+        let mtime = file_mtime(config_path);
+        if mtime == self.config_mtime {
+            return;
+        }
+        self.config_mtime = mtime;
+        if let Ok(cfg) = AgentConfig::load_or_default(config_path) {
+            self.apply(&cfg.save_buffer_hotkey, &cfg.bookmark_hotkey);
+        }
+    }
+
+    fn apply(&mut self, save_spec: &str, bookmark_spec: &str) {
+        let save_trimmed = save_spec.trim();
+        let bookmark_trimmed = bookmark_spec.trim();
+        if save_trimmed != self.save_spec {
+            Self::rebind(
+                self.manager.as_ref(),
+                &mut self.save_hk,
+                save_trimmed,
+                "save_buffer",
+            );
+            self.save_spec = save_trimmed.to_string();
+        }
+        if bookmark_trimmed != self.bookmark_spec {
+            Self::rebind(
+                self.manager.as_ref(),
+                &mut self.bookmark_hk,
+                bookmark_trimmed,
+                "bookmark",
+            );
+            self.bookmark_spec = bookmark_trimmed.to_string();
+        }
+    }
+
+    fn rebind(
+        manager: Option<&GlobalHotKeyManager>,
+        slot: &mut Option<HotKey>,
+        spec: &str,
+        label: &str,
+    ) {
+        let Some(mgr) = manager else { return };
+        if let Some(old) = slot.take() {
+            if let Err(e) = mgr.unregister(old) {
+                log::warn!("couldn't unregister previous {label} hotkey: {e}");
+            }
+        }
+        if spec.is_empty() {
+            return;
+        }
+        let Ok(hk) = spec
+            .parse::<HotKey>()
+            .inspect_err(|e| log::warn!("invalid {label} hotkey '{spec}': {e}"))
+        else {
+            return;
+        };
+        if let Err(e) = mgr.register(hk) {
+            log::warn!("couldn't register {label} hotkey '{spec}': {e}");
+            return;
+        }
+        log::info!("registered {label} global hotkey '{spec}'");
+        *slot = Some(hk);
+    }
+
+    fn save_id(&self) -> Option<u32> {
+        self.save_hk.map(|hk| hk.id())
+    }
+
+    fn bookmark_id(&self) -> Option<u32> {
+        self.bookmark_hk.map(|hk| hk.id())
+    }
+}
+
+fn file_mtime(path: &std::path::Path) -> Option<SystemTime> {
+    std::fs::metadata(path).ok()?.modified().ok()
+}
+
 /// How often to re-check the agent's recording state and whether it's
 /// still alive, independent of menu clicks — catches state changes made by
 /// another control client and crashes/relaunches.
@@ -71,12 +175,18 @@ fn format_tooltip(status: Option<AgentStatus>, now_ms: i64) -> String {
     match status {
         None => "GhostPerf — Starting…".to_string(),
         Some(AgentStatus {
+            recording: false,
+            flight_recorder: true,
+            ..
+        }) => "GhostPerf — Flight Recorder".to_string(),
+        Some(AgentStatus {
             recording: false, ..
         }) => "GhostPerf — Idle".to_string(),
         Some(AgentStatus {
             recording: true,
             session_id,
             started_at,
+            ..
         }) => {
             let id_part = session_id.map(|id| format!(" #{id}")).unwrap_or_default();
             let dur_part = started_at
@@ -201,31 +311,14 @@ fn run() -> anyhow::Result<()> {
     });
 
     // Global hotkeys for Flight Recorder retroactive save (`save_buffer`) and
-    // manual stutter bookmark (`mark`), registered on the tray's main thread.
-    let agent_cfg =
-        AgentConfig::load_or_default(AgentConfig::default_config_path()).unwrap_or_default();
-    let hotkey_manager = GlobalHotKeyManager::new()
-        .inspect_err(|e| log::warn!("couldn't create tray global hotkey manager: {e}"))
-        .ok();
-    let register_hk = |spec: &str, label: &str| -> Option<u32> {
-        let mgr = hotkey_manager.as_ref()?;
-        let trimmed = spec.trim();
-        if trimmed.is_empty() {
-            return None;
-        }
-        let hk: HotKey = trimmed
-            .parse()
-            .inspect_err(|e| log::warn!("invalid {label} hotkey '{trimmed}': {e}"))
-            .ok()?;
-        mgr.register(hk)
-            .inspect_err(|e| log::warn!("couldn't register {label} hotkey '{trimmed}': {e}"))
-            .ok()?;
-        log::info!("registered {label} global hotkey '{trimmed}'");
-        Some(hk.id())
-    };
-    let save_buffer_hk_id = register_hk(&agent_cfg.save_buffer_hotkey, "save_buffer");
-    let bookmark_hk_id = register_hk(&agent_cfg.bookmark_hotkey, "bookmark");
-    if save_buffer_hk_id.is_some() || bookmark_hk_id.is_some() {
+    // manual stutter bookmark (`mark`), registered on the tray's main thread
+    // and live-reloaded if `agent.toml` changes.
+    let config_path = AgentConfig::default_config_path();
+    let agent_cfg = AgentConfig::load_or_default(&config_path).unwrap_or_default();
+    let mut hotkeys = TrayHotkeys::init(&config_path, &agent_cfg);
+    // Always attach the event handler (even if initial hotkeys are empty) so
+    // hotkeys enabled later via Settings fire immediately after reload.
+    {
         let hk_proxy = event_loop.create_proxy();
         GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
             if event.state == HotKeyState::Pressed {
@@ -236,8 +329,12 @@ fn run() -> anyhow::Result<()> {
 
     let start_item = MenuItem::new("Start recording", true, None);
     let stop_item = MenuItem::new("Stop recording", false, None);
-    let bookmark_item = MenuItem::new("Add Bookmark", false, None);
-    let save_buffer_item = MenuItem::new("Save Flight Recorder Buffer", true, None);
+    let bookmark_item = MenuItem::new("Add Bookmark", agent_cfg.flight_recorder_enabled, None);
+    let save_buffer_item = MenuItem::new(
+        "Save Flight Recorder Buffer",
+        agent_cfg.flight_recorder_enabled,
+        None,
+    );
     let open_ui_item = MenuItem::new("Open UI", true, None);
     // Checkmarks rather than a "Show"/"Hide" label that changes: ticked
     // while the overlay is running, and while it's in edit mode (draggable
@@ -284,6 +381,7 @@ fn run() -> anyhow::Result<()> {
     welcome::show_on_first_run(&tray);
 
     let mut recording = false;
+    let mut flight_recorder = agent_cfg.flight_recorder_enabled;
     let mut last_tooltip = String::from("GhostPerf — Idle");
     // Set once Quit starts stopping the agent. Poll ticks queued while Quit
     // blocks on the agent's exit are still delivered afterwards, and without
@@ -292,7 +390,6 @@ fn run() -> anyhow::Result<()> {
 
     event_loop.run(move |event, _target, control_flow| {
         let _keep_lock = &instance_lock;
-        let _keep_hk = &hotkey_manager;
         *control_flow = ControlFlow::Wait;
         if quitting {
             return;
@@ -301,9 +398,9 @@ fn run() -> anyhow::Result<()> {
         let menu_event = match event {
             Event::UserEvent(TickEvent::Menu(event)) => Some(event),
             Event::UserEvent(TickEvent::HotKey(id)) => {
-                if save_buffer_hk_id == Some(id) {
+                if hotkeys.save_id() == Some(id) {
                     send_to_agent(agent_port(), "save_buffer");
-                } else if bookmark_hk_id == Some(id) {
+                } else if hotkeys.bookmark_id() == Some(id) {
                     send_to_agent(agent_port(), "mark Hotkey bookmark");
                 }
                 None
@@ -337,6 +434,7 @@ fn run() -> anyhow::Result<()> {
                 if offer_autostart {
                     sync_autostart_check(&autostart_item);
                 }
+                hotkeys.reload_if_changed(&config_path);
 
                 let tooltip = format_tooltip(status, now_millis());
                 if tooltip != last_tooltip {
@@ -345,27 +443,30 @@ fn run() -> anyhow::Result<()> {
                 }
 
                 if let Some(st) = status {
-                    if st.recording != recording {
+                    if st.recording != recording || st.flight_recorder != flight_recorder {
+                        let recording_changed = st.recording != recording;
                         recording = st.recording;
+                        flight_recorder = st.flight_recorder;
                         start_item.set_enabled(!recording);
                         stop_item.set_enabled(recording);
-                        bookmark_item.set_enabled(recording);
-                        let icon = if recording {
-                            icons::recording_icon()
-                        } else {
-                            icons::idle_icon()
-                        };
-                        let _ = tray.set_icon(Some(icon));
+                        bookmark_item.set_enabled(recording || flight_recorder);
+                        save_buffer_item.set_enabled(flight_recorder && !recording);
+                        if recording_changed {
+                            let icon = if recording {
+                                icons::recording_icon()
+                            } else {
+                                icons::idle_icon()
+                            };
+                            let _ = tray.set_icon(Some(icon));
+                        }
                     }
                 }
 
-                // Catches the overlay exiting on its own (e.g. a crash),
-                // not just toggles through this menu. `is_running` is a
-                // non-blocking `Child::try_wait`, not a process scan — see
-                // overlay.rs's module doc for why that's fine to do every
-                // poll tick, unlike the agent/UI checks above.
-                sync_check(&overlay_item, overlay.is_running());
-                sync_check(&move_overlay_item, overlay.is_editing());
+                // Single probe per poll tick; cleans up stale `overlay.port`
+                // if the overlay exited abnormally.
+                let (ov_running, ov_editing) = overlay.poll_state();
+                sync_check(&overlay_item, ov_running);
+                sync_check(&move_overlay_item, ov_editing);
                 None
             }
             _ => None,
@@ -481,6 +582,7 @@ mod tests {
                     recording: false,
                     session_id: None,
                     started_at: None,
+                    flight_recorder: false,
                 }),
                 100_000,
             ),
@@ -489,9 +591,22 @@ mod tests {
         assert_eq!(
             format_tooltip(
                 Some(AgentStatus {
+                    recording: false,
+                    session_id: None,
+                    started_at: None,
+                    flight_recorder: true,
+                }),
+                100_000,
+            ),
+            "GhostPerf — Flight Recorder"
+        );
+        assert_eq!(
+            format_tooltip(
+                Some(AgentStatus {
                     recording: true,
                     session_id: Some(12),
                     started_at: Some(1_000),
+                    flight_recorder: false,
                 }),
                 46_000,
             ),
@@ -503,6 +618,7 @@ mod tests {
                     recording: true,
                     session_id: Some(12),
                     started_at: Some(0),
+                    flight_recorder: false,
                 }),
                 14 * 60 * 1000,
             ),
@@ -514,6 +630,7 @@ mod tests {
                     recording: true,
                     session_id: Some(7),
                     started_at: Some(0),
+                    flight_recorder: false,
                 }),
                 (65 * 60) * 1000,
             ),

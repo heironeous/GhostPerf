@@ -51,13 +51,29 @@ impl OverlayHandle {
         }
     }
 
+    /// Returns `(running, editing)` in a single check instead of probing
+    /// `overlay.port` twice per poll tick. If `overlay.port` exists but
+    /// refuses connections while we have no live child, removes the stale
+    /// port file so subsequent polls don't hit the 500 ms connect timeout.
+    pub fn poll_state(&mut self) -> (bool, bool) {
+        let child_alive = self.child_alive();
+        let port_path = agent_config::overlay_port_file_path();
+        if let Some(port) = agent_config::read_port_file(&port_path) {
+            if let Some(status) = OverlayStatus::query(port) {
+                self.editing = status.editing;
+                return (true, status.editing);
+            }
+            if !child_alive {
+                let _ = agent_config::remove_port_file(&port_path);
+            }
+        }
+        (child_alive, child_alive && self.editing)
+    }
+
     /// `true` if the overlay is running (either our spawned child is still
     /// alive, or an independently started overlay answers on `overlay.port`).
     pub fn is_running(&mut self) -> bool {
-        if self.child_alive() {
-            return true;
-        }
-        Self::live_port().and_then(OverlayStatus::query).is_some()
+        self.poll_state().0
     }
 
     fn forget(&mut self) {
@@ -96,11 +112,7 @@ impl OverlayHandle {
     /// `status` from `overlay.port` so edits made from the UI's Settings
     /// screen stay in sync with the tray checkmark.
     pub fn is_editing(&mut self) -> bool {
-        if let Some(status) = Self::live_port().and_then(OverlayStatus::query) {
-            self.editing = status.editing;
-            return status.editing;
-        }
-        self.child_alive() && self.editing
+        self.poll_state().1
     }
 
     /// Switches edit mode, starting the overlay first if it's needed and

@@ -4,6 +4,16 @@
 
 use std::collections::HashMap;
 
+/// Converts a Windows QPC (`EventHeader.TimeStamp`) counter value to
+/// milliseconds using the system's `QueryPerformanceFrequency` ticks/sec.
+/// Returns `None` if `ticks <= 0` or `freq <= 0`.
+pub fn qpc_to_ms(ticks: i64, freq: i64) -> Option<f64> {
+    if ticks <= 0 || freq <= 0 {
+        return None;
+    }
+    Some((ticks as f64) * 1000.0 / (freq as f64))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FrameSummary {
     pub pid: u32,
@@ -112,5 +122,15 @@ mod tests {
         let mut by_pid = HashMap::new();
         by_pid.insert(100, vec![10.0]);
         assert_eq!(summarize_presents(&by_pid, Some(100), 1.0), None);
+    }
+
+    #[test]
+    fn qpc_to_ms_converts_ticks_accurately_and_rejects_invalid_inputs() {
+        // 10 MHz QPC clock (standard on modern x86_64 Windows): 166_667 ticks ≈ 16.6667 ms.
+        let ms = qpc_to_ms(166_667, 10_000_000).unwrap();
+        assert!((ms - 16.6667).abs() < 1e-4, "ms={ms}");
+        assert_eq!(qpc_to_ms(0, 10_000_000), None);
+        assert_eq!(qpc_to_ms(100, 0), None);
+        assert_eq!(qpc_to_ms(-5, 10_000_000), None);
     }
 }

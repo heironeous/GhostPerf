@@ -3,6 +3,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use agent_config::{OverlayConfig, OverlayCorner};
+use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 
 use crate::commands::{Command, ControlServer};
@@ -72,13 +73,11 @@ pub struct OverlayApp {
     poller: Poller,
     placement: Placement,
     visible: bool,
-    /// Held only to keep the registration alive (its `Drop` unregisters
-    /// the hotkey) — `main.rs` already logged the outcome of creating and
-    /// registering it. `None` if either step failed or the config's
-    /// hotkey string didn't parse; the hotkey is just unavailable then,
-    /// not fatal (the tray's menu item still works).
-    _hotkey_manager: Option<GlobalHotKeyManager>,
-    hotkey_id: Option<u32>,
+    /// Held to keep the registration alive and to re-register the hotkey live
+    /// when `overlay.toml` is reloaded. `None` if creating the manager failed;
+    /// the hotkey is unavailable then, not fatal (the tray menu still works).
+    hotkey_manager: Option<GlobalHotKeyManager>,
+    registered_hotkey: Option<HotKey>,
     window: NativeWindow,
     config_path: PathBuf,
     control: Option<ControlServer>,
@@ -109,7 +108,7 @@ impl OverlayApp {
         config: OverlayConfig,
         config_path: PathBuf,
         hotkey_manager: Option<GlobalHotKeyManager>,
-        hotkey_id: Option<u32>,
+        registered_hotkey: Option<HotKey>,
         window: NativeWindow,
         control: Option<ControlServer>,
         poller: Poller,
@@ -126,8 +125,8 @@ impl OverlayApp {
             placement,
             poller,
             visible: true,
-            _hotkey_manager: hotkey_manager,
-            hotkey_id,
+            hotkey_manager,
+            registered_hotkey,
             window,
             config_path,
             control,
@@ -166,7 +165,15 @@ impl OverlayApp {
                     || new_cfg.corner != self.config.corner
                     || new_cfg.monitor_index != self.config.monitor_index
                     || (new_cfg.margin_px - self.config.margin_px).abs() > 0.01;
+                let hotkey_changed = new_cfg.hotkey.trim() != self.config.hotkey.trim();
                 self.config = new_cfg;
+                self.poller.set_min_gap(self.refresh_interval());
+                if let Some(latest_ts) = self.history.latest_ts() {
+                    self.history.prune(latest_ts, self.config.history_seconds);
+                }
+                if hotkey_changed {
+                    self.rebind_hotkey();
+                }
                 if placement_changed {
                     self.placement = if self.config.position.is_some() {
                         Placement::Saved
@@ -177,16 +184,49 @@ impl OverlayApp {
                     };
                 }
                 log::info!(
-                    "reloaded overlay config (opacity={:.2}, corner={:?}, position={:?}, history={}@{}s)",
+                    "reloaded overlay config (opacity={:.2}, corner={:?}, position={:?}, refresh={}ms, history={}@{}s)",
                     self.config.opacity,
                     self.config.corner,
                     self.config.position,
+                    self.config.refresh_interval_ms,
                     self.config.show_history,
                     self.config.history_seconds
                 );
                 ctx.request_repaint();
             }
             Err(e) => log::warn!("failed to reload {}: {e:#}", self.config_path.display()),
+        }
+    }
+
+    fn rebind_hotkey(&mut self) {
+        if let (Some(mgr), Some(old)) = (&self.hotkey_manager, self.registered_hotkey.take()) {
+            if let Err(e) = mgr.unregister(old) {
+                log::warn!("couldn't unregister previous overlay hotkey: {e}");
+            }
+        }
+        let Some(new_hk) = crate::hotkey_from_config(&self.config.hotkey) else {
+            log::info!("overlay global hotkey disabled");
+            return;
+        };
+        if self.hotkey_manager.is_none() {
+            self.hotkey_manager = GlobalHotKeyManager::new()
+                .inspect_err(|e| log::warn!("couldn't create global hotkey manager: {e}"))
+                .ok();
+        }
+        if let Some(mgr) = &self.hotkey_manager {
+            match mgr.register(new_hk) {
+                Ok(()) => {
+                    log::info!(
+                        "global hotkey '{}' registered (toggles visibility)",
+                        self.config.hotkey
+                    );
+                    self.registered_hotkey = Some(new_hk);
+                }
+                Err(e) => log::warn!(
+                    "couldn't register global hotkey '{}': {e}",
+                    self.config.hotkey
+                ),
+            }
         }
     }
 
@@ -276,7 +316,9 @@ impl OverlayApp {
     /// [`eframe::App::logic`]), which is the only way a hidden window can
     /// ever ask to be shown again.
     fn poll_hotkey(&mut self, ctx: &egui::Context) {
-        let Some(id) = self.hotkey_id else { return };
+        let Some(id) = self.registered_hotkey.map(|hk| hk.id()) else {
+            return;
+        };
         while let Ok(event) = GlobalHotKeyEvent::receiver().try_recv() {
             if event.id == id && event.state == HotKeyState::Pressed {
                 self.visible = !self.visible;

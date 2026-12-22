@@ -143,10 +143,12 @@ mod tests {
         ));
         let _ = std::fs::remove_file(&path);
 
-        let mut cfg = OverlayConfig::default();
-        cfg.opacity = 0.42;
-        cfg.corner = OverlayCorner::BottomLeft;
-        cfg.monitor_index = 1;
+        let cfg = OverlayConfig {
+            opacity: 0.42,
+            corner: OverlayCorner::BottomLeft,
+            monitor_index: 1,
+            ..OverlayConfig::default()
+        };
         cfg.save(&path).unwrap();
 
         let loaded = OverlayConfig::load_or_default(&path).unwrap();

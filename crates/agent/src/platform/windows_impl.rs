@@ -209,7 +209,7 @@ impl PlatformCounters {
         unsafe {
             let mut value = PDH_FMT_COUNTERVALUE::default();
             let r = PdhGetFormattedCounterValue(counter, PDH_FMT_DOUBLE, None, &mut value);
-            (r == 0).then(|| value.Anonymous.doubleValue)
+            (r == 0).then_some(value.Anonymous.doubleValue)
         }
     }
 
@@ -275,8 +275,10 @@ impl PlatformCounters {
             let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
                 return;
             };
-            let mut entry = PROCESSENTRY32W::default();
-            entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+            let mut entry = PROCESSENTRY32W {
+                dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+                ..Default::default()
+            };
             if Process32FirstW(snap, &mut entry).is_ok() {
                 loop {
                     self.thread_cache

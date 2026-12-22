@@ -18,6 +18,10 @@ pub struct Summary {
     pub peak_net: Option<f64>,
     /// Peak GPU utilization, 0–100%, when GPU counters were recorded.
     pub peak_gpu: Option<f64>,
+    /// Average FPS when passive ETW FPS tracking recorded frames.
+    pub avg_fps: Option<f64>,
+    /// Minimum 1% low FPS across the session (worst hitch).
+    pub min_fps_1pct_low: Option<f64>,
     /// Hottest real sensor, °C. Sensors that read one fixed value for the
     /// whole session are left out (see `TempSeries::constant_sensors`): a
     /// board's placeholder 28 °C isn't a peak worth showing.
@@ -27,9 +31,12 @@ pub struct Summary {
 impl Summary {
     pub fn of(data: &ChartData) -> Self {
         let max = |it: &mut dyn Iterator<Item = f64>| it.reduce(f64::max);
+        let min = |it: &mut dyn Iterator<Item = f64>| it.reduce(f64::min);
         let cpu = &data.cpu;
         let avg_cpu =
             (!cpu.is_empty()).then(|| cpu.iter().map(|p| p.y).sum::<f64>() / cpu.len() as f64);
+        let avg_fps = (!data.fps.is_empty())
+            .then(|| data.fps.iter().map(|p| p.y).sum::<f64>() / data.fps.len() as f64);
         let constant: Vec<String> = data
             .temps
             .constant_sensors()
@@ -49,6 +56,8 @@ impl Summary {
                 .map(|(r, w)| r.y + w.y)),
             peak_net: max(&mut data.net_rx.iter().zip(&data.net_tx).map(|(r, t)| r.y + t.y)),
             peak_gpu: max(&mut data.gpu.iter().map(|p| p.y)),
+            avg_fps,
+            min_fps_1pct_low: min(&mut data.fps_1pct_low.iter().map(|p| p.y)),
             peak_temp: max(&mut data
                 .temps
                 .lines

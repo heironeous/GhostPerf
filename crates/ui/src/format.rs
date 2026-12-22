@@ -247,7 +247,7 @@ mod tests {
     #[test]
     fn datetime_formats_a_known_instant() {
         // 2026-11-17T12:00:00Z
-        let ms = 1794916800_000;
+        let ms = 1_794_916_800_000;
         let utc = chrono::DateTime::from_timestamp_millis(ms).unwrap();
         let expected = chrono::DateTime::<chrono::Local>::from(utc)
             .format("%Y-%m-%d %H:%M:%S")

@@ -3,9 +3,10 @@ use std::time::{Duration, Instant};
 
 use agent_config::{
     autostart, AgentConfig, OverlayConfig, OverlayCorner, OverlayStatus, OVERLAY_EDIT_OFF,
-    OVERLAY_EDIT_ON, OVERLAY_RELOAD,
+    OVERLAY_EDIT_ON, OVERLAY_RELOAD, OVERLAY_SHUTDOWN,
 };
 
+use crate::agent_link::AgentLink;
 use crate::theme;
 
 const DEFAULT_MAX_DB_CAP_MB: u64 = 500;
@@ -28,10 +29,11 @@ pub struct SettingsView {
     offer_autostart: bool,
     autostart_error: Option<String>,
 
-    /// Overlay settings (`overlay.toml`) + live state from `overlay.port`.
+    /// Overlay settings (`overlay.toml`) + last observed edit state (to pick
+    /// up dragged position updates written by the overlay).
     overlay_config_path: PathBuf,
     overlay_config: OverlayConfig,
-    overlay_status: Option<OverlayStatus>,
+    last_overlay_editing: bool,
     overlay_feedback: Option<String>,
 
     last_poll: Instant,
@@ -52,7 +54,6 @@ impl SettingsView {
         let overlay_config_path = OverlayConfig::default_config_path();
         let overlay_config =
             OverlayConfig::load_or_default(&overlay_config_path).unwrap_or_default();
-        let overlay_status = query_overlay_status();
 
         Self {
             config_path,
@@ -67,7 +68,7 @@ impl SettingsView {
             autostart_error: None,
             overlay_config_path,
             overlay_config,
-            overlay_status,
+            last_overlay_editing: false,
             overlay_feedback: None,
             last_poll: Instant::now(),
         }
@@ -79,14 +80,27 @@ impl SettingsView {
             self.autostart_enabled = enabled;
             self.offer_autostart = !agent_config::is_portable() || enabled;
         }
-        self.overlay_status = query_overlay_status();
     }
 
-    pub fn ui(&mut self, ui: &mut egui::Ui) -> Option<crate::app::Action> {
+    /// Re-reads only `position` from `overlay.toml` so a drag performed while
+    /// Settings was open is reflected in the UI and not overwritten on Save.
+    fn sync_overlay_position_from_disk(&mut self) {
+        if let Ok(on_disk) = OverlayConfig::load_or_default(&self.overlay_config_path) {
+            self.overlay_config.position = on_disk.position;
+        }
+    }
+
+    pub fn ui(&mut self, ui: &mut egui::Ui, link: &AgentLink) -> Option<crate::app::Action> {
         ui.ctx().request_repaint_after(LIVE_STATE_POLL);
         if self.last_poll.elapsed() >= LIVE_STATE_POLL {
             self.refresh_live_state();
         }
+        let overlay_status = link.overlay_status();
+        let editing_now = overlay_status.is_some_and(|s| s.editing);
+        if self.last_overlay_editing && !editing_now {
+            self.sync_overlay_position_from_disk();
+        }
+        self.last_overlay_editing = editing_now;
 
         ui.heading("Settings");
         ui.weak(
@@ -260,7 +274,7 @@ impl SettingsView {
                     ui.end_row();
 
                     ui.label("Save buffer hotkey")
-                        .on_hover_text("Global tray hotkey to save the Flight Recorder buffer (takes effect on tray restart)");
+                        .on_hover_text("Global tray hotkey to save the Flight Recorder buffer (reloaded live by the tray)");
                     ui.add(
                         egui::TextEdit::singleline(&mut self.config.save_buffer_hotkey)
                             .desired_width(140.0),
@@ -268,7 +282,7 @@ impl SettingsView {
                     ui.end_row();
 
                     ui.label("Bookmark hotkey")
-                        .on_hover_text("Global tray hotkey to stamp a bookmark during recording (takes effect on tray restart)");
+                        .on_hover_text("Global tray hotkey to stamp a bookmark during recording or Flight Recorder mode (reloaded live by the tray)");
                     ui.add(
                         egui::TextEdit::singleline(&mut self.config.bookmark_hotkey)
                             .desired_width(140.0),
@@ -344,7 +358,7 @@ impl SettingsView {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new("In-Game Overlay").strong());
                 ui.add_space(8.0);
-                match self.overlay_status {
+                match overlay_status {
                     Some(st) if st.editing => {
                         ui.label(
                             egui::RichText::new("● Running (Move mode)")
@@ -356,7 +370,7 @@ impl SettingsView {
                         ui.label(egui::RichText::new("● Running").small().color(theme::GOOD));
                     }
                     None => {
-                        ui.label(theme::caption("Not running (enable from tray menu)"));
+                        ui.label(theme::caption("Not running"));
                     }
                 }
             });
@@ -366,10 +380,40 @@ impl SettingsView {
             )));
             ui.add_space(6.0);
 
-            // Live actions when the overlay is running.
+            // Live actions for the overlay.
             ui.horizontal_wrapped(|ui| {
-                let running = self.overlay_status.is_some();
-                let editing = self.overlay_status.is_some_and(|s| s.editing);
+                let running = overlay_status.is_some();
+                let editing = editing_now;
+                if ui
+                    .button(if running {
+                        "Stop Overlay"
+                    } else {
+                        "Show Overlay"
+                    })
+                    .on_hover_text(if running {
+                        "Close the running in-game overlay"
+                    } else {
+                        "Launch the click-through in-game overlay"
+                    })
+                    .clicked()
+                {
+                    if running {
+                        self.overlay_feedback = Some(match send_to_overlay(OVERLAY_SHUTDOWN) {
+                            Some(Ok(_)) => {
+                                link.assume_overlay(None);
+                                "Overlay stopped.".to_string()
+                            }
+                            Some(Err(e)) => format!("Failed to stop overlay: {e:#}"),
+                            None => "Overlay is not running.".to_string(),
+                        });
+                    } else {
+                        self.overlay_feedback = Some(match launch_sibling_overlay() {
+                            Ok(()) => "Overlay launched.".to_string(),
+                            Err(e) => format!("Failed to launch overlay: {e:#}"),
+                        });
+                    }
+                }
+
                 let move_btn = ui.add_enabled(
                     running,
                     egui::Button::new(if editing {
@@ -382,7 +426,7 @@ impl SettingsView {
                 let move_btn = if running {
                     move_btn.on_hover_text("Toggle draggable edit mode on the running overlay")
                 } else {
-                    move_btn.on_disabled_hover_text("Start the overlay from the tray menu first")
+                    move_btn.on_disabled_hover_text("Start the overlay first")
                 };
                 if move_btn.clicked() {
                     let cmd = if editing {
@@ -392,8 +436,9 @@ impl SettingsView {
                     };
                     self.overlay_feedback = Some(match send_to_overlay(cmd) {
                         Some(Ok(_)) => {
-                            self.refresh_live_state();
+                            link.assume_overlay(Some(OverlayStatus { editing: !editing }));
                             if editing {
+                                self.sync_overlay_position_from_disk();
                                 "Overlay locked.".to_string()
                             } else {
                                 "Overlay unlocked — drag it to reposition.".to_string()
@@ -413,7 +458,7 @@ impl SettingsView {
                     .clicked()
                 {
                     self.overlay_config.position = None;
-                    self.overlay_feedback = Some(self.save_and_reload_overlay());
+                    self.overlay_feedback = Some(self.save_and_reload_overlay(false));
                 }
                 if let Some([x, y]) = self.overlay_config.position {
                     ui.label(theme::caption(format!("Pinned at ({x:.0}, {y:.0})")));
@@ -452,6 +497,14 @@ impl SettingsView {
                         });
                     ui.end_row();
 
+                    ui.label("Monitor index").on_hover_text(
+                        "0 = primary monitor (best-effort on secondary monitors when using corner placement)",
+                    );
+                    ui.add(
+                        egui::DragValue::new(&mut self.overlay_config.monitor_index).range(0..=15),
+                    );
+                    ui.end_row();
+
                     ui.label("Edge margin (px)");
                     ui.add(
                         egui::DragValue::new(&mut self.overlay_config.margin_px).range(0.0..=200.0),
@@ -478,7 +531,7 @@ impl SettingsView {
                     ui.end_row();
 
                     ui.label("Toggle hotkey").on_hover_text(
-                        "Global accelerator (e.g. Ctrl+Alt+O); takes effect on overlay restart",
+                        "Global accelerator (e.g. Ctrl+Alt+O); applied live on Save",
                     );
                     ui.add(
                         egui::TextEdit::singleline(&mut self.overlay_config.hotkey)
@@ -490,7 +543,7 @@ impl SettingsView {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 if ui.button("Save Overlay Settings").clicked() {
-                    self.overlay_feedback = Some(self.save_and_reload_overlay());
+                    self.overlay_feedback = Some(self.save_and_reload_overlay(true));
                 }
                 if let Some(msg) = &self.overlay_feedback {
                     ui.label(msg);
@@ -501,7 +554,10 @@ impl SettingsView {
         None
     }
 
-    fn save_and_reload_overlay(&self) -> String {
+    fn save_and_reload_overlay(&mut self, preserve_dragged_position: bool) -> String {
+        if preserve_dragged_position {
+            self.sync_overlay_position_from_disk();
+        }
         match self.overlay_config.save(&self.overlay_config_path) {
             Ok(()) => match send_to_overlay(OVERLAY_RELOAD) {
                 Some(Ok(r)) if r.starts_with("OK") => {
@@ -517,6 +573,20 @@ impl SettingsView {
     }
 }
 
+fn launch_sibling_overlay() -> anyhow::Result<()> {
+    let exe = std::env::current_exe()?;
+    let dir = exe
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("couldn't determine executable directory"))?;
+    let name = format!("ghostperf-overlay{}", std::env::consts::EXE_SUFFIX);
+    let path = dir.join(&name);
+    if !path.is_file() {
+        anyhow::bail!("couldn't find {name} next to {}", exe.display());
+    }
+    std::process::Command::new(path).spawn()?;
+    Ok(())
+}
+
 fn corner_label(corner: OverlayCorner) -> &'static str {
     match corner {
         OverlayCorner::TopLeft => "Top left",
@@ -524,11 +594,6 @@ fn corner_label(corner: OverlayCorner) -> &'static str {
         OverlayCorner::BottomLeft => "Bottom left",
         OverlayCorner::BottomRight => "Bottom right",
     }
-}
-
-fn query_overlay_status() -> Option<OverlayStatus> {
-    let port = agent_config::read_port_file(&agent_config::overlay_port_file_path())?;
-    OverlayStatus::query(port)
 }
 
 fn send_to_overlay(command: &str) -> Option<anyhow::Result<String>> {

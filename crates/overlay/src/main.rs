@@ -26,25 +26,21 @@ fn main() -> eframe::Result {
     let config_path = agent_config::OverlayConfig::default_config_path();
     let config = agent_config::OverlayConfig::load_or_default(&config_path).unwrap_or_default();
 
-    // Must be created on this thread, before `run_native` starts pumping
-    // it: on Windows the hotkey is delivered as a message on whichever
-    // thread's event loop is running when it's registered (see
-    // `global_hotkey`'s crate docs). Kept alive for the process's
-    // lifetime by moving it into the app below, not dropped here.
-    let hotkey = hotkey_from_config(&config.hotkey);
-    let manager = hotkey.as_ref().and_then(|hk| {
-        let manager = GlobalHotKeyManager::new()
-            .inspect_err(|e| log::warn!("couldn't create the global hotkey manager: {e}"))
-            .ok()?;
-        manager
-            .register(*hk)
+    // Create the hotkey manager on this thread even if the initial hotkey is
+    // empty, so a later `reload` that enables a hotkey can register it live.
+    let manager = GlobalHotKeyManager::new()
+        .inspect_err(|e| log::warn!("couldn't create the global hotkey manager: {e}"))
+        .ok();
+    let registered_hotkey = hotkey_from_config(&config.hotkey).and_then(|hk| {
+        let mgr = manager.as_ref()?;
+        mgr.register(hk)
             .inspect_err(|e| log::warn!("couldn't register global hotkey '{}': {e}", config.hotkey))
             .ok()?;
         log::info!(
             "global hotkey '{}' registered (toggles visibility)",
             config.hotkey
         );
-        Some(manager)
+        Some(hk)
     });
 
     let options = eframe::NativeOptions {
@@ -70,7 +66,7 @@ fn main() -> eframe::Result {
                 config,
                 config_path,
                 manager,
-                hotkey.map(|hk| hk.id()),
+                registered_hotkey,
                 window,
                 control,
                 poller,
@@ -106,7 +102,7 @@ fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
 /// `None` (hotkey disabled, not fatal) for an empty or unparsable string —
 /// e.g. a hand-edited `overlay.toml`. The tray's menu item still toggles
 /// the overlay either way.
-fn hotkey_from_config(hotkey: &str) -> Option<HotKey> {
+pub(crate) fn hotkey_from_config(hotkey: &str) -> Option<HotKey> {
     if hotkey.trim().is_empty() {
         return None;
     }

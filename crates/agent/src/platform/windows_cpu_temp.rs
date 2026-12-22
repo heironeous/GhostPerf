@@ -32,6 +32,10 @@ use super::cpu_temp::{dedupe_cpu_readings, is_cpu_temp_sensor, parse_hwinfo_shm}
 use super::thermal;
 
 const WMI_REPROBE_INTERVAL: Duration = Duration::from_secs(30);
+/// After this many consecutive empty WMI queries (e.g. LibreHardwareMonitor
+/// was closed while its WMI namespace remains registered), drop the WMI
+/// connection and fall back to the 30 s re-probe backoff.
+const WMI_EMPTY_RELEASE_THRESHOLD: u32 = 3;
 const HWINFO_SHM_NAMES: &[&str] = &[r"Global\HWiNFO_SENS_SM2", r"Local\HWiNFO_SENS_SM2"];
 const LHM_NAMESPACES: &[&str] = &[r"root\LibreHardwareMonitor", r"root\OpenHardwareMonitor"];
 
@@ -42,6 +46,7 @@ fn wide(s: &str) -> Vec<u16> {
 pub struct CpuTempReader {
     wmi_service: Option<IWbemServices>,
     last_wmi_probe: Option<Instant>,
+    empty_wmi_reads: u32,
     com_ready: bool,
     logged_source: Option<&'static str>,
 }
@@ -57,6 +62,7 @@ impl CpuTempReader {
         Self {
             wmi_service: None,
             last_wmi_probe: None,
+            empty_wmi_reads: 0,
             com_ready,
             logged_source: None,
         }
@@ -104,14 +110,31 @@ impl CpuTempReader {
                 return None;
             }
             self.last_wmi_probe = Some(Instant::now());
-            self.wmi_service = connect_lhm_wmi();
+            self.empty_wmi_reads = 0;
+            let (svc, initial) = connect_lhm_wmi()?;
+            self.wmi_service = Some(svc);
+            return Some(initial);
         }
         let service = self.wmi_service.as_ref()?;
         match query_lhm_temps(service) {
-            Some(readings) => Some(readings),
+            Some(readings) if !readings.is_empty() => {
+                self.empty_wmi_reads = 0;
+                Some(readings)
+            }
+            Some(_) => {
+                self.empty_wmi_reads += 1;
+                if self.empty_wmi_reads >= WMI_EMPTY_RELEASE_THRESHOLD {
+                    // Tool likely exited while leaving its WMI namespace behind;
+                    // drop the handle so we back off to WMI_REPROBE_INTERVAL.
+                    self.wmi_service = None;
+                    self.last_wmi_probe = Some(Instant::now());
+                }
+                None
+            }
             None => {
                 // LHM exited or WMI connection broke; re-probe on next interval.
                 self.wmi_service = None;
+                self.last_wmi_probe = Some(Instant::now());
                 None
             }
         }
@@ -164,7 +187,11 @@ fn read_hwinfo_shm() -> Option<Vec<TempReading>> {
     }
 }
 
-fn connect_lhm_wmi() -> Option<IWbemServices> {
+/// Connects to the first LHM/OHM WMI namespace that actively exposes CPU
+/// temperature sensors. Checking for live readings prevents a stale, empty
+/// `root\LibreHardwareMonitor` namespace from masking a running
+/// `root\OpenHardwareMonitor` instance.
+fn connect_lhm_wmi() -> Option<(IWbemServices, Vec<TempReading>)> {
     unsafe {
         let locator: IWbemLocator =
             CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER).ok()?;
@@ -190,7 +217,11 @@ fn connect_lhm_wmi() -> Option<IWbemServices> {
                 None,
                 EOAC_NONE,
             );
-            return Some(svc);
+            if let Some(readings) = query_lhm_temps(&svc) {
+                if !readings.is_empty() {
+                    return Some((svc, readings));
+                }
+            }
         }
         None
     }

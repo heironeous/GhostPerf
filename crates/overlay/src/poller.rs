@@ -10,7 +10,7 @@
 //! because a stale `agent.port` (the agent crashed) can block a request for
 //! the 500 ms connect timeout: both would freeze painting and the hotkey.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -26,6 +26,7 @@ pub enum Reading {
 pub struct Poller {
     reading: Arc<Mutex<Reading>>,
     active: Arc<AtomicBool>,
+    min_gap_ms: Arc<AtomicU64>,
     thread: std::thread::Thread,
 }
 
@@ -35,17 +36,26 @@ impl Poller {
     pub fn start(ctx: egui::Context, min_gap: Duration) -> Self {
         let reading = Arc::new(Mutex::new(Reading::Waiting));
         let active = Arc::new(AtomicBool::new(true));
+        let min_gap_ms = Arc::new(AtomicU64::new(min_gap.as_millis().max(50) as u64));
         let weak = Arc::downgrade(&reading);
         let thread_active = active.clone();
+        let thread_gap = min_gap_ms.clone();
         let handle = std::thread::Builder::new()
             .name("agent-poller".into())
-            .spawn(move || poll_loop(weak, thread_active, ctx, min_gap))
+            .spawn(move || poll_loop(weak, thread_active, thread_gap, ctx))
             .expect("failed to start the agent poller thread");
         Self {
             reading,
             active,
+            min_gap_ms,
             thread: handle.thread().clone(),
         }
+    }
+
+    /// Updates the polling interval live when `overlay.toml` is reloaded.
+    pub fn set_min_gap(&self, min_gap: Duration) {
+        self.min_gap_ms
+            .store(min_gap.as_millis().max(50) as u64, Ordering::Relaxed);
     }
 
     pub fn reading(&self) -> Reading {
@@ -73,8 +83,8 @@ impl Poller {
 fn poll_loop(
     reading: Weak<Mutex<Reading>>,
     active: Arc<AtomicBool>,
+    min_gap_ms: Arc<AtomicU64>,
     ctx: egui::Context,
-    min_gap: Duration,
 ) {
     let port_file = agent_config::port_file_path();
     let mut last_ts = None;
@@ -87,6 +97,7 @@ fn poll_loop(
             std::thread::park_timeout(Duration::from_secs(1));
             continue;
         }
+        let min_gap = Duration::from_millis(min_gap_ms.load(Ordering::Relaxed).max(50));
         let asked = Instant::now();
         // Re-read on every request: the agent picks a new port on every start.
         let new = match agent_config::read_port_file(&port_file) {

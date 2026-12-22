@@ -159,6 +159,7 @@ pub struct StatusSnapshot {
     pub session_id: Option<i64>,
     pub started_at: Option<i64>,
     pub samples_buffered: usize,
+    pub flight_recorder: bool,
 }
 
 /// Runs on a dedicated thread and is the sole owner of the SQLite `Store`.
@@ -201,13 +202,18 @@ pub fn run(
                     store
                         .start_session(started_at, label.as_deref(), Some(host_info()))
                         .map_err(anyhow::Error::from)
-                        .map(|id| {
+                        .inspect(|&id| {
                             current_session = Some((id, started_at));
                             spike_watch = SpikeWatch::default();
                             thermal_watch = ThermalWatch::default();
+                            // Clear any pre-recording Flight Recorder history so
+                            // stale data from hours before this session can't
+                            // linger after recording ends.
+                            ring.clear();
+                            ring_spike_watch = SpikeWatch::default();
+                            ring_thermal_watch = ThermalWatch::default();
                             recording_flag.store(true, Ordering::SeqCst);
                             log::info!("session {id} started (label: {label:?})");
-                            id
                         })
                 };
                 if let Err(e) = &result {
@@ -216,8 +222,10 @@ pub fn run(
                 let _ = reply.send(result);
             }
             Ok(CoreMsg::Stop { reply }) => {
+                let mut should_prune = false;
                 let result = if let Some((id, started_at)) = current_session.take() {
                     recording_flag.store(false, Ordering::SeqCst);
+                    should_prune = true;
                     finish_session(
                         &store,
                         &config,
@@ -233,7 +241,12 @@ pub fn run(
                 if let Err(e) = &result {
                     log::error!("failed to stop session: {e:#}");
                 }
+                // Reply before retention pruning: a size-cap prune runs
+                // VACUUM, which can outlast the client's 2 s IPC timeout.
                 let _ = reply.send(result);
+                if should_prune {
+                    prune_by_retention(&store, &config);
+                }
             }
             Ok(CoreMsg::Status { reply }) => {
                 let snapshot = StatusSnapshot {
@@ -241,6 +254,7 @@ pub fn run(
                     session_id: current_session.map(|(id, _)| id),
                     started_at: current_session.map(|(_, started_at)| started_at),
                     samples_buffered: buffer.len(),
+                    flight_recorder: config.flight_recorder_enabled,
                 };
                 let _ = reply.send(snapshot);
             }
@@ -268,6 +282,8 @@ pub fn run(
                 }
                 if !config.flight_recorder_enabled {
                     ring.clear();
+                } else {
+                    ring.prune_to_latest(config.flight_recorder_minutes);
                 }
                 // Reply before pruning: a size-cap prune ends in a VACUUM,
                 // which on a large database can outlast the client's 2 s
@@ -332,6 +348,7 @@ pub fn run(
                                 log::info!(
                                     "flight recorder auto-saved session {id} ({count} samples) after {value:.0} ms stall"
                                 );
+                                prune_by_retention(&store, &config);
                             }
                             Err(e) => log::warn!("flight recorder auto-save failed: {e:#}"),
                         }
@@ -339,11 +356,21 @@ pub fn run(
                 }
             }
             Ok(CoreMsg::SaveBuffer { label, reply }) => {
-                let res = save_ring_buffer(&store, &config, &ring, label.as_deref(), true);
+                let res = if current_session.is_some() {
+                    Err(anyhow::anyhow!(
+                        "a session is already recording; stop it instead of saving the flight recorder buffer"
+                    ))
+                } else {
+                    save_ring_buffer(&store, &config, &ring, label.as_deref(), true)
+                };
+                let saved = res.is_ok();
                 if let Ok((id, count)) = &res {
                     log::info!("flight recorder saved session {id} ({count} samples)");
                 }
                 let _ = reply.send(res);
+                if saved {
+                    prune_by_retention(&store, &config);
+                }
             }
             Ok(CoreMsg::Mark { note, reply }) => {
                 let ts = now_millis();
@@ -391,6 +418,8 @@ pub fn run(
                         // only trace. The session isn't lost either way: the
                         // next agent start closes it as orphaned.
                         log::error!("failed to close session {id} on shutdown: {e:#}");
+                    } else {
+                        prune_by_retention(&store, &config);
                     }
                 }
                 break;
@@ -459,12 +488,12 @@ fn finish_session(
         "session {id} stopped after {:.1}s ({correlated} Event Log entries correlated)",
         (ended_at - started_at) as f64 / 1000.0
     );
-    prune_by_retention(store, config);
     Ok(())
 }
 
 /// Persists a snapshot of the Flight Recorder in-memory ring buffer into a
-/// completed session in SQLite.
+/// completed session in SQLite. Cleans up the partial session row on error so
+/// failed writes never leave an orphaned open session behind.
 fn save_ring_buffer(
     store: &Store,
     config: &AgentConfig,
@@ -497,12 +526,18 @@ fn save_ring_buffer(
     }
 
     let id = store.start_session(started_at, Some(final_label), Some(host_info()))?;
-    store.insert_metrics_batch(id, &samples)?;
-    if !events.is_empty() {
-        store.insert_events_batch(id, &events)?;
+    let write_res = (|| -> storage::Result<()> {
+        store.insert_metrics_batch(id, &samples)?;
+        if !events.is_empty() {
+            store.insert_events_batch(id, &events)?;
+        }
+        store.stop_session(id, ended_at)?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = store.delete_session(id);
+        return Err(e.into());
     }
-    store.stop_session(id, ended_at)?;
-    prune_by_retention(store, config);
     Ok((id, samples.len()))
 }
 
@@ -1320,6 +1355,53 @@ mod tests {
             .any(|e| e.kind == "bookmark" && e.detail.as_deref() == Some("micro-stutter")));
 
         drop(reader);
+        remove_db(&db_path);
+    }
+
+    #[test]
+    fn start_clears_stale_ring_buffer_and_save_buffer_refuses_while_recording() {
+        let db_path = temp_db("flight-recorder-start-clears");
+        let store = Store::open(&db_path).unwrap();
+        let config = AgentConfig {
+            flight_recorder_enabled: true,
+            flight_recorder_minutes: 5,
+            eventlog_correlation: false,
+            ..AgentConfig::default()
+        };
+
+        let (tx, rx) = channel();
+        let flag = Arc::new(AtomicBool::new(false));
+        let core = std::thread::spawn(move || run_core(store, rx, config, flag));
+
+        // Seed pre-recording ring buffer sample.
+        tx.send(CoreMsg::Sample(sample(1_000))).unwrap();
+
+        // Start a manual recording: ring buffer is cleared and save_buffer is refused.
+        let (reply, rx_start) = channel();
+        tx.send(CoreMsg::Start { label: None, reply }).unwrap();
+        let _id = rx_start.recv().unwrap().unwrap();
+
+        let (reply, rx_save) = channel();
+        tx.send(CoreMsg::SaveBuffer { label: None, reply }).unwrap();
+        assert!(
+            rx_save.recv().unwrap().is_err(),
+            "save_buffer must be refused while a manual session is recording"
+        );
+
+        let (reply, rx_stop) = channel();
+        tx.send(CoreMsg::Stop { reply }).unwrap();
+        rx_stop.recv().unwrap().unwrap();
+
+        // After stopping, the stale pre-recording sample must not be saved.
+        let (reply, rx_save2) = channel();
+        tx.send(CoreMsg::SaveBuffer { label: None, reply }).unwrap();
+        assert!(
+            rx_save2.recv().unwrap().is_err(),
+            "ring buffer should be empty right after stopping a recording"
+        );
+
+        tx.send(CoreMsg::Shutdown).unwrap();
+        core.join().unwrap();
         remove_db(&db_path);
     }
 }

@@ -94,9 +94,9 @@ const CPU_PERF_HINT: &str = "Performance: the CPU's speed relative to its base c
     (over 100% is turbo; the clock is on hover). Limit: the most the CPU is currently \
     allowed, 100% when nothing holds it back. A limit dropping under load is the CPU \
     throttling for heat or power (marked as CPU throttling). Windows doesn't say which.";
-const TEMP_HINT: &str = "Every temperature sensor Windows exposes without admin rights: \
-    GPUs (as Task Manager reads them) and ACPI thermal zones (a motherboard or chassis \
-    sensor, never the CPU die). The CPU's own temperature isn't readable this way.";
+const TEMP_HINT: &str = "Every readable temperature sensor: GPUs (as Task Manager reads \
+    them), ACPI thermal zones (motherboard/chassis), and CPU die temperature when HWiNFO64 \
+    shared memory or LibreHardwareMonitor WMI is running.";
 const CPU_HINT: &str = "Whole-machine CPU use. Tick \"Per core\" to add a line for each \
     logical processor; hover one to see which (CPU 0, CPU 1, … as Task Manager numbers \
     them).";
@@ -1342,6 +1342,18 @@ impl DetailView {
                 "Busiest GPU engine across adapters",
             ));
         }
+        if let Some(fps) = s.avg_fps {
+            let hint = s.min_fps_1pct_low.map_or_else(
+                || "Average foreground FPS (passive DXGI ETW)".to_string(),
+                |low| format!("Worst 1% low: {} (passive DXGI ETW)", format_fps(low)),
+            );
+            stats.push(Stat {
+                caption: "Average FPS",
+                value: format_fps(fps),
+                color: theme::TEXT,
+                hint,
+            });
+        }
         if let Some(t) = s.peak_temp {
             stats.push(stat(
                 "Peak temperature",
@@ -1470,12 +1482,22 @@ impl DetailView {
                         .on_hover_text("Stamp a bookmark event at the current instant")
                         .clicked()
                     {
-                        if let Some(port) =
-                            agent_config::read_port_file(&agent_config::port_file_path())
-                        {
-                            if let Err(e) = agent_config::send_command(port, "mark Manual bookmark")
-                            {
-                                self.status = Some(format!("Bookmark failed: {e:#}"));
+                        match agent_config::read_port_file(&agent_config::port_file_path()) {
+                            Some(port) => {
+                                match agent_config::send_command(port, "mark Manual bookmark") {
+                                    Ok(r) if r.starts_with("OK") => {
+                                        self.status = Some("Bookmark added.".into());
+                                    }
+                                    Ok(r) => {
+                                        self.status = Some(format!("Bookmark refused: {r}"));
+                                    }
+                                    Err(e) => {
+                                        self.status = Some(format!("Bookmark failed: {e:#}"));
+                                    }
+                                }
+                            }
+                            None => {
+                                self.status = Some("Bookmark failed: agent is not running.".into());
                             }
                         }
                     }
@@ -2087,7 +2109,7 @@ impl DetailView {
             .vscroll(false)
             .sense(egui::Sense::click())
             .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-            .column(egui_extras::Column::exact(80.0)) // time
+            .column(egui_extras::Column::exact(132.0)) // time (wall clock + elapsed)
             .column(egui_extras::Column::exact(145.0)) // kind
             .column(egui_extras::Column::exact(80.0)) // value
             .column(egui_extras::Column::remainder().at_least(160.0).clip(true)) // detail
@@ -2103,7 +2125,7 @@ impl DetailView {
                     let x = (ev.ts - started_at) as f64 / 1000.0;
                     body.row(24.0, |mut tr| {
                         tr.col(|ui| {
-                            ui.label(format!("{x:.1} s"))
+                            ui.label(format!("{} (+{x:.1}s)", format_wall_time(ev.ts)))
                                 .on_hover_text(format_datetime(ev.ts));
                         });
                         tr.col(|ui| {

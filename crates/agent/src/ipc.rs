@@ -127,7 +127,7 @@ fn dispatch(line: &str, core_tx: &Sender<CoreMsg>, telemetry: &Telemetry) -> Str
             }
             match rx.recv() {
                 Ok(s) => format!(
-                    "OK recording={} session_id={} started_at={} buffered={}",
+                    "OK recording={} session_id={} started_at={} buffered={} flight_recorder={}",
                     s.recording,
                     s.session_id
                         .map(|v| v.to_string())
@@ -135,7 +135,8 @@ fn dispatch(line: &str, core_tx: &Sender<CoreMsg>, telemetry: &Telemetry) -> Str
                     s.started_at
                         .map(|v| v.to_string())
                         .unwrap_or_else(|| "-".into()),
-                    s.samples_buffered
+                    s.samples_buffered,
+                    s.flight_recorder
                 ),
                 Err(_) => "ERR no reply from agent core".to_string(),
             }
