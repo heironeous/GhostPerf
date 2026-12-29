@@ -1,8 +1,10 @@
-# GhostPerf — Done (Phases 1–8 and Post-Phase-7 Polish)
+# GhostPerf — Completed Phase History (Phases 1–8)
 
-Archived history for completed phases of the Windows Performance Monitor project, moved out of `TODO.md` once each phase was fully implemented and verified. This is where the detail lives: what was built, what was tested (unit tests, smoke tests, and on which platform), and the dated "Fixes from first Windows run" write-ups for each phase.
+> **Looking for the user guide?** See [`../README.md`](../README.md). This archive is the historical development journal for GhostPerf's first eight milestones, preserved here once each phase was completed.
 
-See `../TODO.md` for current status, the architecture, and the prioritized list of open work — including items that originated in the phases below but remain open and are tracked there instead: **code signing** (Phase 5), **ETW FPS / frametime tracking** (Phase 6), and **CPU die temperature** (Phase 8). See `../AGENTS.md` for how work actually gets done in this repo.
+Each section below records what was built, how it was tested (unit tests, smoke tests, and on which platform), and the dated "Fixes from first Windows run" notes for that phase.
+
+See [`../TODO.md`](../TODO.md) for current project status, architecture, and the follow-up P0–P4 milestones (which also completed the three items originally deferred from Phases 5, 6, and 8: **code signing**, **passive ETW FPS / frametime tracking**, and **CPU die temperature pass-through**). See [`../AGENTS.md`](../AGENTS.md) for contributor and dev-environment workflows.
 
 ---
 

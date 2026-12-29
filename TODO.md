@@ -1,22 +1,27 @@
-# GhostPerf — TODO
+# GhostPerf — Project Status & Roadmap
 
-**Status at a glance:** Phases 1–8 (agent core, intermittent-issue detection, tray, session viewer UI, packaging & CI releases, gaming overlay, live session view, temperatures & throttling) and post-Phase-7 UI/overlay polish are complete. All completed phase checklists, verification logs, and "Fixes from first Windows run" write-ups live in [`planning/DONE-TODO.md`](planning/DONE-TODO.md). New to this repo? Read [`AGENTS.md`](AGENTS.md) for environment setup, cross-compilation/testing workflows, and conventions; this file covers the architecture and the prioritized list of open work.
+> **Looking to just install and use GhostPerf?** Start with the user guide in [`README.md`](README.md). This document tracks project status, technical architecture, completed improvement milestones, and remaining hands-on checks.
+
+**Status at a glance:** All core phases (Phases 1–8) and the full P0–P4 + post-P4 improvement roadmap are **implemented and passing all automated tests**. GhostPerf currently includes background recording, intermittent freeze/spike/temperature/Event Log detection, Flight Recorder instant-replay mode, manual bookmarks, the native Session Viewer with live charts and side-by-side session comparison, a click-through in-game overlay with history sparklines, safe driver-free CPU temperature pass-through, passive ETW FPS tracking, and installer/portable packaging with optional code signing.
+
+- **Archived history (Phases 1–8):** [`planning/DONE-TODO.md`](planning/DONE-TODO.md) holds the earlier phase checklists, verification logs, and "Fixes from first Windows run" write-ups.
+- **Contributor / AI agent workflow:** [`AGENTS.md`](AGENTS.md) covers environment setup, cross-compilation/testing workflows, and repo conventions.
 
 ---
 
-## Architecture
+## How GhostPerf Fits Together (Architecture)
 
-Four separate binaries, one shared storage format, talking over a local loopback TCP control channel.
+GhostPerf splits its job across four small, fast native Windows apps that share one local database file (`ghostperf.db`) and coordinate over local-only connections (nothing ever leaves your PC):
 
-| Component | Language / Stack | Why |
+| Component | What it does | Tech stack & why |
 |---|---|---|
-| **Agent** (`crates/agent`) | Rust (`windows` crate for PDH/D3DKMT/WinEvt, `sysinfo`, `rusqlite`) | Small native binary, no runtime/GC, minimal idle CPU & memory footprint — critical since it runs continuously on the machine it measures. |
-| **Tray** (`crates/tray`) | Rust (`tray-icon` + `tao`) | Lightweight always-running supervisor & controller; spawns/restarts the agent and launches UI/overlay. |
-| **UI** (`crates/ui`) | Rust (`egui` / `eframe`, `egui_plot`, DX12/GL on Windows) | Fast native rendering with no webview/GC overhead, sharing SQLite types and config directly with the agent. |
-| **Overlay** (`crates/overlay`) | Rust (`egui` / `eframe`, DirectComposition DX12 on Windows) | Click-through, always-on-top, borderless in-game readout sharing the same stack. |
-| **Shared libs** | `crates/storage`, `crates/agent_config`, `crates/logging` | Single SQLite schema/queries, TOML config + `agent.port` client, and file/panic logging for windowless binaries. |
+| **Agent** (`crates/agent`) | Quietly collects CPU, RAM, disk, network, GPU, temperature, FPS, and Event Log data in the background and saves recordings. | Rust (`windows` crate for PDH/D3DKMT/WinEvt/ETW, `sysinfo`, `rusqlite`) — tiny native binary with no runtime/GC and near-zero idle overhead. |
+| **Tray** (`crates/tray`) | Lives in the Windows system tray to start/stop recordings, manage global hotkeys, launch the UI/overlay, and restart the agent if it ever crashes. | Rust (`tray-icon` + `tao`) — minimal always-running supervisor. |
+| **UI** (`crates/ui`) | The Session Viewer window for browsing recordings, watching live charts, comparing two sessions, and changing Settings. | Rust (`egui` / `eframe`, `egui_plot`, DX12/GL on Windows) — responsive native rendering without browser/Electron overhead, sharing database/config code directly with the agent. |
+| **Overlay** (`crates/overlay`) | Optional click-through, always-on-top in-game readout with live usage bars, temperatures, FPS, and history sparklines. | Rust (`egui` / `eframe`, DirectComposition DX12 on Windows) — transparent, non-intrusive window sharing the same stack. |
+| **Shared libraries** | Common database, settings, and logging code used by all four apps so nothing drifts out of sync. | `crates/storage`, `crates/agent_config`, `crates/logging`. |
 
-### IPC & Data Model
+### Technical Details: Local Communication & Database Schema
 
 - **Agent control channel:** Loopback TCP on an OS-assigned port (`127.0.0.1:0`), published to `agent.port` in `data_dir()` (`%APPDATA%\GhostPerf`, or `./data` in portable mode). One newline-terminated text command per connection (`start [label]`, `stop`, `status`, `reload`, `live [after_ts]`, `tail [since_ts]`, `save_buffer [label]`, `mark [note]`, `shutdown`), shared via `agent_config::send_command`.
 - **UI & Overlay:** The UI reads SQLite directly and polls `status`/`tail` from a background thread (`crates/ui/src/agent_link.rs`), syncing with the overlay via `live <after_ts>` (`crates/overlay/src/poller.rs`). The overlay advertises its own loopback control port (`overlay.port`) accepting `status`, `edit on`, `edit off`, `reload`, and `shutdown` so both the tray and UI Settings stay in sync.
@@ -28,13 +33,13 @@ Four separate binaries, one shared storage format, talking over a local loopback
 
 ---
 
-## Prioritized Improvement Plan
+## Improvement Milestones (P0–P4 & Post-P4 Polish)
 
-Ordered from highest-impact reliability/diagnostic wins to longer-term platform extensions.
+Ordered from reliability fixes up through diagnostic features, scaling, everyday workflow upgrades, and platform extensions. All items below are implemented; any remaining hands-on checks are noted under each section.
 
-### P0 — Reliability, Data Integrity & Correctness Fixes
+### P0 — Reliability, Data Integrity & Accuracy
 
-Bugs, silent data-loss paths, and measurement inaccuracies that affect sessions today.
+Hardening recordings against crashes, busy database locks, false alerts after PC sleep, duplicate tray icons, and inaccurate GPU percentages.
 
 - [x] **SQLite concurrency & durability hardening (`crates/storage/src/lib.rs`, `crates/agent/src/core.rs`, `crates/ui/src/data.rs`)** — `Store::open`/`open_read_only`/`open_existing` configure a 5 s `busy_timeout`, skip DDL when `schema_is_current()`, and let `ui::data::Db::open` fall back to read-only; `delete_session` runs in a transaction; `core::flush` retains/caps failed batches for retry (`flush_with_caps`). Tests: `storage::tests::{busy_timeout_is_configured_and_waits_out_a_brief_write_lock, open_read_only_and_open_existing_read_a_readonly_db_without_migrating, delete_session_removes_metrics_events_and_session_together}`, `agent::core::tests::failed_flush_retains_and_caps_buffers_until_retry_succeeds`.
 - [x] **Fix Windows GPU utilization aggregation (`crates/agent/src/platform/windows_impl.rs`, `crates/agent/src/platform/gpu.rs`)** — `gpu::aggregate_utilization` strips the `pid_<N>_` prefix to group `\GPU Engine(*)` instances by hardware engine `(luid, phys, eng, engtype)`, sums across PIDs per engine, and takes the max engine across adapters (matching Task Manager). Tests: `platform::gpu::tests::*`.
@@ -43,7 +48,7 @@ Bugs, silent data-loss paths, and measurement inaccuracies that affect sessions 
 - [x] **Bound IPC server connections (`crates/agent/src/ipc.rs`)** — `handle_connection` sets 2 s read/write socket timeouts (`CONN_IO_TIMEOUT`) and caps command lines at 4096 bytes (`MAX_COMMAND_LINE_BYTES`). Tests: `ipc::tests::{silent_client_times_out_instead_of_hanging_handler, oversized_command_line_is_rejected}`.
 - [x] **Runtime log rotation (`crates/logging/src/lib.rs`)** — `FileLogger` tracks `bytes_written` and closes, rotates to `.log.1`, and re-opens the log file at runtime whenever it exceeds `MAX_LOG_BYTES` (5 MiB). Test: `logging::tests::runtime_logging_rotates_once_size_cap_is_exceeded`.
 - [x] **Single-instance guard for `ghostperf-tray` (`crates/agent_config/src/instance_lock.rs`, `crates/tray/src/main.rs`, `crates/agent/src/main.rs`)** — extracted `acquire_instance_lock` into `agent_config` so both `agent.lock` and `tray.lock` share one exclusive OS lock implementation; a second tray exits cleanly before creating a duplicate icon. Test: `agent_config::instance_lock::tests::second_acquire_fails_until_first_is_released`.
-- [x] **Fix `README.md` typo ([README.md](README.md#L115))** — replaced literal tab in `	emp_spike` with `` `temp_spike` `` (and code-formatted `` `cpu_throttle` ``).
+- [x] **Fix `README.md` typo** — replaced literal tab in `	emp_spike` with `` `temp_spike` `` (and code-formatted `` `cpu_throttle` ``).
 
 **P0 verification (2026-12-07, Windows 11, RTX 3060 Ti):** `cargo fmt --check`, `cargo clippy --workspace --all-targets` (no new warnings), `cargo build --workspace`, and `cargo test --workspace` all pass (all crates, including new tests for SQLite `busy_timeout`/read-only open/transactional delete/flush retry+cap, Windows GPU engine aggregation, `SpikeWatch` hysteresis, `stall::classify_wakeup` sleep vs. stall start-stamping, IPC timeouts/line limits, runtime log rotation, and shared `acquire_instance_lock`). Smoke-tested `target\debug\ghostperf-agent.exe` and `ghostperf-tray.exe` in an isolated scratch `%APPDATA%`: real PDH GPU aggregation reported `gpu_pct=1.4`, recording/stop/shutdown exited 0 cleanly, and a duplicate `ghostperf-tray.exe` exited 0 immediately when `tray.lock` was held.
 
@@ -56,9 +61,9 @@ Bugs, silent data-loss paths, and measurement inaccuracies that affect sessions 
 
 ---
 
-### P1 — Core Troubleshooting & Diagnostic Gaps
+### P1 — Better Diagnostics & Troubleshooting
 
-Making recorded sessions substantially more useful for pinpointing root causes.
+Making recorded sessions much easier to read and act on: clickable Events table, full readable Windows Event Log descriptions, tracking memory/disk hogs alongside CPU hogs, extra charts (GPU, context switches, page faults), leak-growth columns in Processes, and PC hardware details on each session.
 
 - [x] **Inspectable, interactive Events table in `DetailView` (`crates/ui/src/views/session_detail.rs`)** — filterable Events card with kind chips, formatted `value`, hoverable full `detail`, "Show all" toggle, and click-to-focus (±30 s chart zoom + ±10 s process selection, pausing live follow). Tests: `views::session_detail::tests::{event_values_format_with_kind_specific_units, event_focus_window_clamps_to_session_bounds, filter_events_sorts_chronologically_and_respects_kind_filter}`.
 - [x] **Capture Windows Event Log messages, not just provider + EventID (`crates/agent/src/eventlog/windows_impl.rs`, `format.rs`)** — caches `EvtOpenPublisherMetadata` handles per correlation pass and formats event text via `EvtFormatMessage` (falling back to `<EventData>` values), collapsed/truncated to 240 chars. Verified against real Windows 11 System/Application logs (38/38 events formatted in 0.13 s) + unit tests `eventlog::format::tests::{extract_event_data_reads_named_and_unnamed_values, clean_message_collapses_whitespace_and_truncates_with_ellipsis, format_event_detail_combines_source_and_cleaned_message}`.
@@ -79,9 +84,9 @@ Making recorded sessions substantially more useful for pinpointing root causes.
 
 ---
 
-### P2 — Performance & Scaling for Continuous / Long-Running Use
+### P2 — Performance & Scaling for Long Recordings
 
-Keeping background footprint tiny and the UI responsive over weeks of multi-hour recordings.
+Keeping background CPU usage tiny and the Session Viewer fast and smooth even with weeks of multi-hour recordings saved.
 
 - [x] **Replace `ProcessRefreshKind::everything()` in `Sampler::sample` (`crates/agent/src/sampler.rs`)** — `process_refresh_kind()` now requests only `.with_cpu().with_memory().with_disk_usage()` in both `Sampler::new` (`System::new_with_specifics`) and `Sampler::sample`, skipping env vars, command lines, exe paths, working dirs, and users on every tick. Tests: `sampler::tests::{process_refresh_kind_requests_only_cpu_memory_and_disk, sampler_populates_process_names_and_metrics_with_narrow_refresh}`.
 - [x] **Eliminate the `N+1` full-table JSON scan in `SessionsView::refresh` (`crates/storage/src/lib.rs`, `crates/ui/src/data.rs`)** — added a `session_summaries` cache table populated transactionally in `stop_session` and `close_orphaned_sessions` (cleaned up on `delete_session`/`prune_older_than`, invalidated on metric/event writes), plus `Store::list_sessions_with_summaries` which joins cached summaries in a single query, lazily backfills legacy completed sessions once (skipped on read-only DBs), and computes live stats only for still-recording sessions. Tests: `storage::tests::{stop_session_caches_summary_and_list_uses_cached_rows, list_sessions_with_summaries_backfills_completed_sessions_and_keeps_active_live, close_orphaned_sessions_and_prune_keep_summary_cache_consistent, open_read_only_reads_legacy_db_without_session_summaries_table}`.
@@ -97,9 +102,9 @@ Keeping background footprint tiny and the UI responsive over weeks of multi-hour
 
 ---
 
-### P3 — Always-On Capture, Settings & Overlay Enhancements
+### P3 — Always-On Flight Recorder, Full Settings & Overlay Sparklines
 
-High-value workflow upgrades, incorporating the former Phase 9 and Phase 10 plans.
+Big everyday usability upgrades: instant-replay Flight Recorder mode with global hotkeys, managing every setting (including the overlay and Windows startup) right inside the app, live mini trend graphs in the overlay, search/filter in the Sessions list, and live status in the tray tooltip.
 
 - [x] **Always-on Ring-Buffer ("Flight Recorder") mode + manual bookmark hotkey (`crates/agent/src/ring_buffer.rs`, `core.rs`, `ipc.rs`, `stall.rs`, `crates/tray/src/main.rs`, `crates/ui/src/views/{session_detail,settings}.rs`)** — `FlightRingBuffer` retains the last `flight_recorder_minutes` of samples & events in RAM with zero disk writes while idle; supports retroactive save (`save_buffer [label]`), severe-stall auto-save (`flight_recorder_auto_save_stall_ms` with 60 s cooldown), manual bookmarks (`mark [note]`), tray menu items + global hotkeys (`save_buffer_hotkey` / `bookmark_hotkey`), live Bookmark button in `DetailView`, and Settings controls. Tests: `ring_buffer::tests::retains_only_samples_and_events_within_the_time_window`, `core::tests::flight_recorder_buffers_with_zero_disk_writes_and_saves_retroactively`.
 - [x] **Full Settings coverage & overlay control port (formerly Phase 9, `crates/agent_config/src/{autostart,control_port,overlay_config}.rs`, `crates/overlay/src/{commands,app}.rs`, `crates/tray/src/overlay.rs`, `crates/ui/src/views/settings.rs`)** — moved `autostart` into `agent_config` (resolving sibling `ghostperf-tray` from any binary, with portable-mode guard); replaced the tray-private overlay stdin pipe with a loopback TCP server (`overlay.port`) supporting `status`, `edit on`, `edit off`, `reload`, and `shutdown`; exposed all remaining `AgentConfig` fields, shared autostart, live overlay status + "Move Overlay" toggle + opacity slider + corner/margin/refresh/hotkey/sparklines + "Reset saved position", and 1 s live-state polling in Settings. Tests: `agent_config::autostart::format::tests::*`, `agent_config::control_port::tests::overlay_status_parses_editing_flag`, `overlay::commands::tests::tcp_control_roundtrip_handles_status_edit_reload_and_shutdown`.
@@ -115,9 +120,9 @@ High-value workflow upgrades, incorporating the former Phase 9 and Phase 10 plan
 
 ---
 
-### P4 — Platform Extensions & Release Polish
+### P4 — Temperatures, Passive FPS, Session Compare & Code Signing
 
-Larger spikes and external-dependency items.
+Safe driver-free CPU temperature support (via HWiNFO64 / LibreHardwareMonitor), passive game FPS & stutter tracking, side-by-side session comparison, and optional Authenticode code signing for release packages.
 
 - [x] **CPU die temperature via a safe source (open item from Phase 8, `crates/agent/src/platform/{cpu_temp,windows_cpu_temp,windows_impl}.rs`, `crates/agent/src/thermal_watch.rs`, `crates/agent_config/src/lib.rs`, `crates/ui/src/views/settings.rs`)** — added zero-driver user-mode pass-through readers for HWiNFO64 shared memory (`Global\HWiNFO_SENS_SM2`, read-only `OpenFileMappingW`) and LibreHardwareMonitor/OpenHardwareMonitor WMI (`root\LibreHardwareMonitor`, with 30 s re-probe backoff when not installed), emitting `SensorKind::Cpu` readings, plus `cpu_temp_threshold_c` (default `90 °C`) in `AgentConfig`, `ThermalWatch`, and Settings. Tests: `platform::cpu_temp::tests::*`, `thermal_watch::tests::cpu_temperatures_fire_at_cpu_temp_threshold`.
 - [x] **Passive ETW FPS & frametime-spike tracking (open item from Phase 6, `crates/agent/src/fps/{mod,stats,windows_impl,generic_impl}.rs`, `crates/storage/src/lib.rs`, `crates/agent/src/{sampler,telemetry,ipc,core}.rs`, `crates/ui/src/{chart_data,views/session_detail,views/settings}.rs`)** — added passive real-time ETW `Microsoft-Windows-DXGI` Present consumer (no DLL injection/hooking) with foreground-PID preference and graceful dormant fallback when lacking `Performance Log Users`/admin rights; persists `fps` and `frametime_p99_ms` columns, publishes `fps=` in `live` replies (automatically shown by the table-driven overlay), emits `frametime_spike` events above `frametime_spike_threshold_ms`, and adds an `FPS` (FPS + 1% low) chart toggle in `DetailView`. Tests: `fps::stats::tests::*`, `storage::tests::*`, `overlay::live_reply::tests::parses_a_full_reading`.
@@ -137,7 +142,7 @@ Larger spikes and external-dependency items.
 
 ### Post-P4 Hardening & Polish (2026-12-22)
 
-Audit fixes and end-to-end polish across agent, tray, overlay, and UI:
+Final reliability fixes and polish across all four apps (accurate FPS frame timing, smoother WMI sensor fallback, Flight Recorder edge cases, instant live reload for overlay and tray hotkeys, CSV/Compare/Detail refinements, and refreshed user documentation):
 
 - [x] **Fix ETW FPS QPC timestamping, flush cadence & spawn cleanup (`crates/agent/src/fps/{windows_impl,stats}.rs`)** — `on_event_record` now converts the kernel QPC `EventHeader.TimeStamp` via `QueryPerformanceFrequency` (`stats::qpc_to_ms`) instead of callback batch-delivery time (which collapsed batched frames into sub-ms bursts and corrupted `frametime_p99_ms`), sets `EVENT_TRACE_PROPERTIES::FlushTimer = 1` so live FPS updates every second instead of stalling until a 64 KiB buffer fills, and cleans up `Arc::from_raw`/trace handles if spawning the consumer thread fails. Test: `fps::stats::tests::qpc_to_ms_converts_ticks_accurately_and_rejects_invalid_inputs`.
 - [x] **Fix WMI CPU temperature fallback & backoff (`crates/agent/src/platform/windows_cpu_temp.rs`)** — `connect_lhm_wmi` now verifies a namespace actually yields live temperature sensors before binding to it (so a stale empty `root\LibreHardwareMonitor` doesn't shadow a running `root\OpenHardwareMonitor`), and releases the WMI service after 3 consecutive empty reads so closing LHM/OHM returns to the 30 s re-probe backoff.

@@ -1,133 +1,278 @@
 # GhostPerf
 
-A lightweight Windows performance monitor built to catch *intermittent* problems — stalls, spikes, leaks — that only show up occasionally and are gone by the time you go looking for them. A background agent records CPU/mem/disk/net/GPU, temperatures and CPU throttling, per-process stats, stall and threshold events, and correlated Event Log entries into a local SQLite file; a tray icon controls it; a session viewer lets you scrub back through a recording afterwards; an optional in-game overlay shows live CPU/RAM/GPU use and temperatures while you play.
+**Catch the random freezes, game stutters, overheating, and memory leaks that vanish the moment you open Task Manager.**
 
-![GhostPerf session viewer: headline stats, synced CPU, memory, disk and network charts with wall-clock timestamps and event markers, interactive timeline strip, filterable Events table, and sortable Processes table with leak deltas](docs/screenshot-session-detail.png)
+GhostPerf is a lightweight Windows app that runs quietly in the background and records what your PC is actually doing. When your computer hiccups, slows down, or drops frames, you can open GhostPerf to see *exactly* what happened at that second — which app spiked, whether your CPU or GPU got too hot, or whether Windows logged a hidden error in the background.
 
-The shipping target is Windows. It's developed partly in a Linux container (no Windows machine on hand during initial development), so Windows-only code has both a real implementation and a Linux stand-in used purely to keep the build and test suite running during development — see `AGENTS.md` for how that split works and how to verify Windows-only code without a Windows machine.
+![GhostPerf session viewer showing summary cards, synced CPU, memory, disk and network charts with timestamps and event markers, interactive timeline strip, filterable Events table, and sortable Processes table](docs/screenshot-session-detail.png)
 
-**Status:** Phases 1–8 and the P0–P4 improvement roadmap (Flight Recorder ring buffer, bookmarks, side-by-side session compare, overlay sparklines & Settings controls, safe user-mode CPU die temperature pass-through, passive ETW FPS & frametime tracking, and code-signing integration) are implemented and verified. Full architecture, verification notes, and open manual checks live in [`TODO.md`](TODO.md) — read it before picking up work here.
+## Why GhostPerf?
 
-## Layout
+- **Built for "ghost" problems:** Runs with almost no overhead so you can leave it recording — or turn on **Flight Recorder** mode to keep a rolling instant replay of the last few minutes in memory.
+- **No guessing:** Automatically marks freezes, CPU/memory spikes, overheating, CPU throttling, frametime hitches, and Windows Event Log errors right on your charts.
+- **Easy-to-read viewer:** Zoom into any moment, click an event to jump straight to it, see which apps were busiest (or leaking memory), and compare two recordings side by side.
+- **Optional in-game overlay:** A small, click-through live readout of CPU, RAM, GPU, temperatures, and FPS with mini trend graphs (sparklines) that never steals your mouse or keyboard focus.
+- **Safe and private:** Everything stays 100% on your computer. No account, no cloud uploads, no kernel drivers, and no injecting code into games.
 
-Four binaries, one shared storage format, talking over a local loopback TCP control channel:
+---
 
-| Crate | Binary | What it is |
+## Quick Start (Windows)
+
+Download the latest release from the **Releases** page on GitHub. Choose whichever version fits how you like to install apps:
+
+### Option 1: Standard Installer (Recommended)
+Download and run **`GhostPerf-Setup-<version>.exe`**.
+- **No administrator password required** — installs just for your Windows user account (in `%LocalAppData%\Programs\GhostPerf`).
+- Adds **GhostPerf** and **GhostPerf Session Viewer** to your Start Menu.
+- Sets GhostPerf to start automatically when Windows starts (you can turn this off anytime from the tray icon or Settings).
+- Uninstalling removes the app cleanly while **keeping your saved recordings** in `%APPDATA%\GhostPerf` so you don't lose your data by accident.
+
+### Option 2: Portable Version (No Install)
+Download **`GhostPerf-portable-<version>.zip`**, unzip it anywhere (including a USB drive), and double-click **`ghostperf-tray.exe`**.
+- Because the unzipped folder contains a `data` folder, GhostPerf automatically stores all settings, recordings, and logs right inside that `data` folder.
+- Leaves nothing behind in Windows settings or startup. You can move the whole folder to another drive or PC and keep all your recordings.
+- *(Want to switch a portable copy back to normal installed-style storage later? Just delete its `data` folder.)*
+
+### First Run
+When you start GhostPerf, it runs quietly in your **Windows system tray** (the small icon area near the bottom-right clock; click the `^` arrow if Windows hides new icons).
+- On your first run, Windows shows a one-time **"GhostPerf is running"** notification so you know it started.
+- **Double-click** the ghost icon to open the **Session Viewer** window.
+- **Right-click** the ghost icon to start/stop recordings, turn on the overlay, or quit.
+
+> **Icon guide:** An **indigo ghost** means GhostPerf is idle (or watching quietly in Flight Recorder mode). A **red dot** on the ghost means a recording is in progress. Hover your mouse over the icon to see the current status and recording duration.
+
+---
+
+## Everyday Guide
+
+### System Tray Menu & Keyboard Shortcuts
+
+Right-click the GhostPerf ghost icon in your system tray for quick controls:
+
+| Menu item | What it does |
+|---|---|
+| **Start recording** / **Stop recording** | Starts or stops saving a performance recording. |
+| **Add Bookmark** | Drops a manual marker at the exact second you felt a stutter or freeze (enabled while recording or in Flight Recorder mode). |
+| **Save Flight Recorder Buffer** | Saves the last few minutes from memory as a permanent recording (enabled when Flight Recorder is on and you aren't already manually recording). |
+| **Open UI** | Opens the Session Viewer window (or brings it to the front). Same as double-clicking the tray icon. |
+| **Show Overlay** | Turns the live in-game readout on or off. |
+| **Move Overlay** | Lets you drag the overlay anywhere on screen; click again to lock it back in place. |
+| **Start with Windows** | Starts GhostPerf automatically when you sign in (hidden in Portable mode). |
+| **Quit** | Safely stops any active recording, closes the overlay, and exits GhostPerf completely. |
+
+**Default keyboard shortcuts** (work anywhere, even inside a game, and can be changed in **Settings**):
+- **`Ctrl + Alt + O`** — Show or hide the in-game overlay instantly.
+- **`Ctrl + Alt + S`** — Save the Flight Recorder buffer right now.
+- **`Ctrl + Alt + B`** — Drop a manual bookmark right now.
+
+---
+
+### Two Ways to Record
+
+1. **Manual Recording** — Great when you're testing a specific game, app, or workflow.
+   - Click **Start recording** in the tray menu or the top bar of the GhostPerf window.
+   - Do whatever usually causes the problem.
+   - Click **Stop recording** when you're done. GhostPerf automatically attaches any Windows warnings or errors that happened during that window.
+2. **Flight Recorder Mode (Instant Replay for Stutters)** — Great for problems that happen randomly when you weren't expecting them.
+   - Turn on **Flight Recorder** in the **Settings** tab (keeps the last **5 minutes** by default, adjustable up to 60 minutes).
+   - GhostPerf keeps recent data in memory (RAM) with **zero disk writes** while you use your PC normally.
+   - When something stutters, press **`Ctrl + Alt + S`** (or click **Save Flight Recorder Buffer** in the tray) to save those last few minutes as a regular recording.
+   - You can also let GhostPerf **auto-save** the buffer whenever a severe freeze happens (default: freezes of 500 ms or longer).
+
+---
+
+### Reading Your Recordings (The Session Viewer)
+
+Open the Session Viewer by double-clicking the tray icon, clicking **Open UI**, or opening **GhostPerf Session Viewer** from the Start Menu. You can also browse past recordings even if the background collector is stopped.
+
+#### 1. Sessions List
+- Shows every saved recording with its date, length, label, peak CPU usage, and how many notable events occurred (hover over the event count for a quick breakdown).
+- Use the **search box** to find sessions by name, date, `#id`, or PC hardware, or click **Has events** to show only sessions where something went wrong.
+- Click any row to open it, or click **`⋯`** at the start of a row to **Open**, **Compare…**, **Rename**, or **Delete** it.
+
+#### 2. Watching Live
+- If you open a recording while it's still running (or click **Start recording** inside the app), the charts update live about once a second and follow the last 5 minutes.
+- Click **Bookmark** anytime to mark a moment you want to check later.
+- Drag or zoom a chart to look back, then click **▶ Jump to live** to snap back to real time.
+- When you stop recording, GhostPerf automatically pulls in any matching Windows Event Log entries and zooms out to show the full session.
+
+#### 3. Session Detail View
+- **Top summary cards:** At-a-glance averages and peaks for CPU, Memory, Disk, Network, GPU, Average FPS (hover for worst 1% low), Peak Temperature, and total Events. Hover over the session date/duration line at the top to see the PC's hardware info (Windows version, CPU, RAM, and graphics card).
+- **Synced charts:** CPU, Memory, Disk, and Network are shown by default. Click the toggle buttons above the charts to show or hide **GPU**, **FPS**, **CPU speed**, **Disk queue**, **Temperature**, **Context switches**, and **Page faults** (greyed-out buttons explain on hover why that data wasn't available).
+  - **Left-drag** on any chart to pan sideways; **right-drag** to zoom into a box. All charts stay lined up together. Click **Reset zoom** to zoom back out.
+  - Tick **Per core** on the CPU chart to see each processor core individually (hover a line to see which core it is).
+- **Timeline strip:** Drag across the compact strip underneath the charts to highlight a time window — this zooms the charts and filters the **Processes** list to just that window.
+- **Events table:** Lists every automatically detected issue and bookmark with the exact clock time and full details (including readable Windows Event Log messages). Use the filter chips to show only certain event types, or **click any event row** to zoom the charts around it (±30 seconds) and filter the Processes list to the exact ±10 seconds around that moment.
+- **Processes table:** Shows the busiest apps and background programs by CPU, memory, and disk activity (top 10 by default; click **Show all** for the rest).
+  - Click any column header to sort.
+  - Watch the **`Δ Mem`** (memory growth), **`Δ Hdl`** (handle growth), and **`Δ Thr`** (thread growth) columns to spot apps that slowly leak resources over time.
+  - Click **Use visible chart range** to see only what was running during the section you're currently zoomed into.
+- **Actions menu** (top right): **Rename** the session, **Export** to CSV (for spreadsheets) or JSON (complete raw data) saved to the `exports` folder with a **Show in folder** button, or **Delete** the session.
+
+#### Plain-English Guide to Charts & Events
+
+| Term | What it means in plain English |
+|---|---|
+| **Stall** | Windows was briefly too busy to run a lightweight check on time — a strong sign of a micro-freeze or driver hitch. |
+| **CPU / Memory spike** | Processor or RAM usage jumped past your alert threshold (90% by default). |
+| **Frametime spike** | A single game frame took much longer than normal to draw (50 ms or more by default, which feels like a visible stutter). |
+| **Temperature spike** | A CPU, GPU, or motherboard sensor crossed its warning temperature. |
+| **CPU throttling** | Your processor slowed itself down because of heat or power limits. |
+| **Bookmark** | A marker you dropped yourself using the button or `Ctrl + Alt + B`. |
+| **System sleep** | Your PC went to sleep or hibernated mid-recording (marked separately so it isn't mistaken for a freeze). |
+| **Event Log (warning / error / critical)** | A problem Windows itself recorded in the System or Application Event Log while you were recording (such as a graphics driver reset). |
+| **Disk queue** | How many read/write requests are waiting in line for your drive. Consistently above ~2 per drive means storage is bottlenecking, even if speed looks low. |
+| **Context switches** | How rapidly Windows is juggling tasks between apps and drivers. Huge sudden jumps can point to misbehaving drivers or background contention. |
+| **Page faults** | How often apps are requesting or swapping memory pages. Big sustained spikes mean heavy memory churn or running low on RAM. |
+
+---
+
+### Comparing Two Sessions
+
+Click **Compare** in the top bar (or pick **Compare…** from any session's `⋯` menu) to compare two recordings side by side — great for checking whether a driver update, graphics setting, or app change actually helped.
+- Shows **average**, **median (p50)**, **95th percentile (p95)**, and **maximum** numbers with color-coded differences (**B − A**).
+- Alerts you if the two sessions were recorded on different hardware or Windows versions.
+- Compares total events, stalls, and which individual apps used more or less CPU, memory, and disk between the two runs.
+
+---
+
+### Using the In-Game Overlay
+
+Turn the overlay on from the tray menu (**Show Overlay**) or inside **Settings** (**Show Overlay** / **Stop Overlay**).
+
+- Displays a small, semi-transparent panel with live **CPU**, **RAM**, **GPU**, and (when available) **FPS** bars, optional mini history graphs (**sparklines**) underneath, and temperatures on the right.
+- Usage bars automatically turn **amber at 70%** and **red at 90%** so you can spot trouble out of the corner of your eye.
+- **Click-through & non-intrusive:** Has no taskbar button or Alt-Tab entry and never steals clicks or keyboard focus from your game.
+- **Works without recording:** Simply turning the overlay on shows live numbers without writing anything to disk.
+- **Hide/show anytime:** Press **`Ctrl + Alt + O`** to toggle it out of the way for screenshots or menus.
+- **Move it anywhere:** Click **Move Overlay** in the tray menu or Settings. An orange border appears so you can drag the panel anywhere on your screen; click **Move Overlay** again (or **Lock Overlay Position** in Settings) to lock it back into click-through mode. GhostPerf remembers that exact spot until you click **Reset saved position** in Settings.
+
+> **Game tip:** The overlay appears over **Borderless** and **Windowed Fullscreen** games (the default for most modern games). Windows does not allow overlays to draw over legacy **Exclusive Fullscreen** mode without injecting code into the game — if you don't see the overlay in a game, switch the game's display mode to **Borderless Fullscreen**.
+
+---
+
+### Temperatures & FPS (Safe, Driver-Free Design)
+
+Many monitoring tools install low-level kernel drivers that can conflict with game anti-cheat or cause blue screens. **GhostPerf never installs a kernel driver and never injects DLLs into your games.** Here is how it reads temperatures and FPS safely:
+
+- **GPU Temperature:** Works out of the box on NVIDIA and AMD graphics cards (the same reading Windows Task Manager shows). Most integrated Intel graphics chips do not expose a temperature sensor to Windows.
+- **CPU Temperature (optional):** Because Windows doesn't expose CPU core temperatures to normal apps without a kernel driver, GhostPerf automatically reads CPU die temperature if you already have **[HWiNFO64](https://www.hwinfo.com/)** (with *Shared Memory Support* turned on) or **[LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor)** / **OpenHardwareMonitor** running alongside it.
+- **Motherboard ("Board") Temperature:** Reads standard Windows ACPI thermal zones. Many desktop motherboards report a fixed dummy number (like `27.85 °C`) instead of a real sensor — if a sensor never changes during a session, GhostPerf flags it and leaves it out of your Peak Temperature card.
+- **CPU Speed & Throttling:** Always available without extra tools. Even if you don't have a CPU temperature sensor, watching the **CPU speed** chart lets you see if your processor slowed itself down under load due to heat or power limits.
+- **FPS & Frametimes:** Uses Windows' built-in passive ETW graphics event stream (similar to PresentMon) — no game hooks or overlays injected. On Windows, reading that system trace requires your Windows account to be in the **`Performance Log Users`** group (or running elevated). If your account doesn't have that permission, GhostPerf simply leaves FPS off and everything else keeps working normally.
+
+---
+
+### Settings & Where Your Files Live
+
+Open the **Settings** tab inside GhostPerf to adjust everything without editing files by hand:
+- **Agent & Recording:** Sample speed, buffering, automatic cleanup (delete recordings older than *N* days, plus an optional maximum database size), stall/spike/frametime/temperature thresholds, Windows Event Log correlation, passive FPS tracking, Flight Recorder buffer length & auto-save threshold, and global hotkeys.
+- **Startup:** Toggle **Start GhostPerf tray with Windows**.
+- **In-Game Overlay:** Start/stop the overlay, move/lock position, opacity slider, screen corner, monitor, edge margin, refresh speed, history sparklines toggle & duration, and toggle hotkey.
+
+All changes apply **immediately** when you click Save — even if a recording is already running.
+
+#### Where GhostPerf stores your files
+- **Installed version:** `%APPDATA%\GhostPerf\` (paste that into the File Explorer address bar and press Enter).
+- **Portable version:** The `data\` folder right next to `ghostperf-tray.exe`.
+
+Inside that folder you'll find:
+- `ghostperf.db` — Your saved recordings.
+- `agent.toml` and `overlay.toml` — Your settings files (plain text, created automatically on first run).
+- `exports\` — Any CSV or JSON reports you export.
+- `logs\` — Diagnostic log files (`agent.log`, `tray.log`, `ui.log`, `overlay.log`, auto-rotated past 5 MB) — helpful if you ever need to troubleshoot an issue.
+
+---
+
+### Troubleshooting & Common Questions
+
+**I opened GhostPerf, where did the window go?**
+Launching `ghostperf-tray.exe` (or **GhostPerf** from the Start Menu) starts GhostPerf quietly in the **system tray** near the Windows clock (bottom-right). Look for the little ghost icon (you may need to click the `^` overflow arrow) and double-click it to open the main window.
+
+**The in-game overlay doesn't show up inside my game.**
+Switch the game's video setting from *Exclusive Fullscreen* to **Borderless** or **Windowed Fullscreen**. Also check that you didn't accidentally hide it with `Ctrl + Alt + O`.
+
+**Why is my "Board" temperature stuck at 27.85 °C (or another constant number)?**
+Many desktop motherboards report a placeholder value to Windows' ACPI thermal sensor. GhostPerf automatically detects sensors that never move and excludes them from your headline Peak Temperature.
+
+**Why isn't CPU temperature or FPS showing up?**
+- For **CPU temperature**, run HWiNFO64 (with Shared Memory Support enabled) or LibreHardwareMonitor in the background — GhostPerf picks it up automatically.
+- For **FPS**, Windows requires `Performance Log Users` group membership (or running elevated) to read passive DXGI frame events. You can add your account via *Computer Management → Local Users and Groups → Groups → Performance Log Users* (or `net localgroup "Performance Log Users" "%USERNAME%" /add` in an Administrator command prompt, then sign out and back in).
+
+**How do I check logs if something goes wrong?**
+Open your data folder (`%APPDATA%\GhostPerf\logs\` or `data\logs\` in portable mode) and check `agent.log`, `tray.log`, `ui.log`, or `overlay.log`.
+
+---
+
+## For Developers & Contributors
+
+Windows is the only shipping target. Parts of the project were also developed in a Linux dev container, so Windows-only modules have a Linux/generic stand-in so `cargo build` and `cargo test` work off Windows too. See [`AGENTS.md`](AGENTS.md) for environment setup, cross-compilation checks, and coding conventions, [`TODO.md`](TODO.md) for architecture and verification status, [`planning/DONE-TODO.md`](planning/DONE-TODO.md) for archived phase history, and [`assets/README.md`](assets/README.md) for brand/icon assets.
+
+### Project Layout
+
+Four native Rust binaries sharing one SQLite database and talking over local loopback TCP control channels:
+
+| Crate | Binary | Purpose |
 |---|---|---|
-| `crates/agent` | `ghostperf-agent` | Background collector: samples metrics, detects stalls/spikes, writes to SQLite. Runs the control server. |
-| `crates/tray` | `ghostperf-tray` | System tray icon: start/stop recording, shows idle/recording state, launches the agent if it isn't running and relaunches it if it crashes, autostart toggle, "Open UI" or a double-click on the icon (on the live session while recording), "Show Overlay"/"Move Overlay". |
-| `crates/ui` | `ghostperf-ui` | Session viewer: list recorded sessions, chart CPU/mem/disk/net with event markers (live, while a session records), drill into per-process stats, rename/delete/export, start/stop recording, and a settings screen — see "Using the UI" below. |
-| `crates/overlay` | `ghostperf-overlay` | Click-through, always-on-top in-game readout of live CPU/RAM/GPU — see "Using the overlay" below. |
-| `crates/storage` | (lib) | SQLite schema + queries, shared by `agent` and `ui`. |
-| `crates/logging` | (lib) | File logging for the (windowless) binaries: the `log` facade backed by `%APPDATA%\GhostPerf\logs\<binary>.log`, plus panic logging. |
-| `crates/agent_config` | (lib) | `AgentConfig`/`OverlayConfig` and their `agent.toml`/`overlay.toml` load/default logic, plus the `agent.port` file the agent advertises its control port in — shared by all four binaries so they agree on these without duplicating the format. |
+| `crates/agent` | `ghostperf-agent` | Background collector: samples metrics/temps/FPS, detects stalls & spikes, manages Flight Recorder buffer, writes to SQLite, serves the control channel. |
+| `crates/tray` | `ghostperf-tray` | System tray supervisor & controller: launches/restarts the agent, handles tray menu & global hotkeys, toggles UI/overlay and Windows autostart. |
+| `crates/ui` | `ghostperf-ui` | Native `egui`/`eframe` session viewer, live monitor, side-by-side comparison tool, and live Settings editor. |
+| `crates/overlay` | `ghostperf-overlay` | Click-through, always-on-top `egui`/`eframe` (DirectComposition DX12 on Windows) in-game readout with sparklines and `overlay.port` control server. |
+| `crates/storage` | *(lib)* | Shared SQLite schema, migrations, summary cache, and queries. |
+| `crates/agent_config` | *(lib)* | Shared `AgentConfig` (`agent.toml`), `OverlayConfig` (`overlay.toml`), `agent.port` / `overlay.port` helpers, single-instance locking, and Windows autostart. |
+| `crates/logging` | *(lib)* | File logging (`logs/<binary>.log` with 5 MiB runtime rotation) and panic logging for windowless binaries. |
 
-See [`TODO.md`](TODO.md) for the full architecture write-up (data model, IPC protocol, why each language/library choice was made) and [`assets/README.md`](assets/README.md) for the icon/branding assets and how to regenerate them.
-
-## Building
+### Building & Testing
 
 Requires a stable Rust toolchain ([rustup.rs](https://rustup.rs)).
 
-**Windows** (the shipping target):
-
+**Windows:**
 ```powershell
-./build.ps1              # release build
-./build.ps1 -Debug        # debug build
-./build.ps1 -Test         # also runs the test suite after building
+./build.ps1              # release build (target\release\)
+./build.ps1 -Debug       # debug build (target\debug\)
+./build.ps1 -Test        # build and run the full workspace test suite
 ```
 
-Binaries land in `target\release\` (or `target\debug\` with `-Debug`).
-
-**Any platform** (e.g. for development on Linux/macOS):
-
+**Linux / macOS (dev builds & tests):**
 ```sh
 cargo build --workspace --release
 cargo test --workspace
 ```
+On Linux, building `crates/tray`, `crates/ui`, and `crates/overlay` requires GTK/X11/D-Bus dev packages (and `mesa-vulkan-drivers` to run GPU-rendered windows headlessly) — see [`AGENTS.md`](AGENTS.md) for the exact package list.
 
-On Linux, building `crates/tray` (and, via the same underlying X11/Wayland/GTK packages, `crates/ui`) needs some system packages first — see `AGENTS.md` for the exact install command. `crates/agent`, `crates/agent_config`, and `crates/storage` have no such requirement. Actually *running* `crates/ui` additionally needs a working GPU adapter — on Linux without a real GPU, install `mesa-vulkan-drivers` for a software one (see `AGENTS.md`).
-
-## Packaging
+### Packaging & Code Signing
 
 ```powershell
 ./build.ps1 -Package
 ```
+Produces in `dist\`:
+- `GhostPerf-portable-<version>.zip` — the four release `.exe`s plus a `data\` folder containing `README.txt`.
+- `GhostPerf-Setup-<version>.exe` — per-user NSIS installer (`installer/ghostperf.nsi`), built when [NSIS](https://nsis.sourceforge.io/) (`makensis`) is on `PATH` or in its default install folder (`winget install NSIS.NSIS`); skipped with a warning otherwise.
 
-Produces, in `dist\`:
-- `GhostPerf-portable-<version>.zip` — the four exes plus an empty `data` folder. Unzip anywhere and run `ghostperf-tray.exe`; that folder's presence (not a flag) is what makes config/database/logs live next to the exe instead of `%APPDATA%\GhostPerf` — no installer, no registry entries, no autostart (the tray doesn't offer "Start with Windows" in a portable copy). Delete the `data` folder to switch that copy back to installed-style behavior. The folder can be moved or copied elsewhere (another drive, a USB stick) and keeps working with its recordings.
-- `GhostPerf-Setup-<version>.exe` — an NSIS installer (`installer/ghostperf.nsi`), only if [NSIS](https://nsis.sourceforge.io/) is installed (`makensis` on `PATH`, or in NSIS's default install folder, where `winget install NSIS.NSIS` puts it without adding it to `PATH`); skipped with a warning otherwise. Installs per-user under `%LocalAppData%\Programs\GhostPerf` (no admin prompt), adds Start Menu shortcuts, registers autostart (the same `HKCU\...\Run` entry the tray's own "Start with Windows" checkbox manages, so either one can toggle it off), and ships an uninstaller that removes all of that but leaves `%APPDATA%\GhostPerf` (your recordings) alone.
+Optional Authenticode signing (`signtool.exe`, SHA-256 + RFC 3161 timestamp) can be enabled via `-CertPath` / `-CertPassword` / `-CertThumbprint` / `-TimestampUrl` (or `SIGNTOOL_CERT_PFX`, `SIGNTOOL_CERT_PASSWORD`, `SIGNTOOL_CERT_SHA1`, `SIGNTOOL_TIMESTAMP_URL` environment variables).
 
-## Releases (CI)
+### Automated Releases (CI)
 
-`.github/workflows/release.yml` runs on GitHub's Windows runners:
+[`.github/workflows/release.yml`](.github/workflows/release.yml) runs on GitHub's Windows runners:
+- **Push to `main`:** checks `cargo fmt`, runs `./build.ps1 -Test -Package`, tags `vX.Y.Z`, and publishes a GitHub Release with both the installer and portable ZIP. Doc-only pushes (`**/*.md`, `docs/**`, `LICENSE*`) are skipped.
+- **Pull request to `main`:** runs the same build, test, and package checks and uploads packages as workflow artifacts without creating a release.
+- **Manual dispatch:** *Actions → Build & Release → Run workflow* lets you pick `auto`, `patch`, `minor`, or `major` bump.
+- **Optional CI signing:** Configure `CODE_SIGN_PFX_BASE64`, `CODE_SIGN_PFX_PASSWORD`, and (optionally) `CODE_SIGN_TIMESTAMP_URL` as repository secrets.
 
-- **Push to `main`**: checks formatting, then runs `./build.ps1 -Test -Package`. If that passes, it tags the commit `vX.Y.Z` and publishes a GitHub release with both `GhostPerf-Setup-X.Y.Z.exe` and `GhostPerf-portable-X.Y.Z.zip` attached. A push that changes only docs (`*.md` anywhere, `docs/`, `LICENSE*`) doesn't run it.
-- **Pull request to `main`**: the same build, test and package, with no tag or release. The packages are kept as a workflow artifact.
-- **Manual run** (Actions → Build & Release → Run workflow): releases the branch it's run on (only `main` releases), with a choice of which version part to bump.
+Semantic version bumps are computed from commit messages since the last tag (`.github/scripts/next-version.ps1`):
+- **Major:** `#major`, `BREAKING CHANGE:`, or `type!:` (e.g. `feat!: …`)
+- **Minor:** `#minor` or `feat:` / `feat(scope):`
+- **Patch:** everything else (default). `Cargo.toml`'s workspace version acts as a floor.
 
-Versions follow semantic versioning. The commit messages since the last tag decide the bump (`.github/scripts/next-version.ps1`):
+### CLI & Control Channel Reference
 
-| Bump | Write this in any commit message since the last release |
-|---|---|
-| major (`1.4.2` → `2.0.0`) | `#major`, `BREAKING CHANGE:`, or a Conventional Commits `!` (`feat!: …`, `fix(ui)!: …`) |
-| minor (`1.4.2` → `1.5.0`) | `#minor`, or a Conventional Commits `feat: …` / `feat(scope): …` |
-| patch (`1.4.2` → `1.4.3`) | anything else (the default) |
+- **UI startup flags:** `ghostperf-ui --session <id>` opens a specific session; `ghostperf-ui --live` opens the currently recording session (or the Sessions list if idle).
+- **Single-instance locks:** `agent.lock` and `tray.lock` in the data folder prevent duplicate agent/tray processes.
+- **Agent control port (`agent.port`):** OS-assigned loopback TCP port accepting one newline-terminated command per connection: `start [label]`, `stop`, `status`, `reload`, `live [after_ts]`, `tail [since_ts]`, `save_buffer [label]`, `mark [note]`, `shutdown`.
+- **Overlay control port (`overlay.port`):** OS-assigned loopback TCP port accepting `status`, `edit on`, `edit off`, `reload`, `shutdown`.
 
-Git tags are the record of released versions. CI writes the new version into its own copy of `Cargo.toml` before building, so the exes' version info, the installer and the file names all match the tag, but it doesn't commit that back. The `version` in `Cargo.toml` is therefore a floor: the first release uses it as is, and setting it above the latest tag (say to `1.0.0`) makes the next release exactly that version. Local builds keep reporting the `Cargo.toml` version.
-
-## Running
-
-1. Start `ghostperf-tray` (the agent doesn't need to be started separately — the tray launches it if it isn't already running, and relaunches it if it crashes).
-2. Use the tray menu (right-click the icon) or the UI's top bar to start/stop a recording session. Double-click the icon to open the UI, same as "Open UI" in the menu.
-3. **Quit** in the tray menu also shuts the agent down: any recording in progress is stopped and saved, then both processes exit.
-
-Neither binary opens a window or console on Windows (the tray is just the tray icon). So that a first start isn't silent, the tray shows a one-time "GhostPerf is running" notification from its icon (once per data folder; delete `tray-welcome-shown` there to see it again). It waits for the next start if Windows notifications are turned off. Their output goes to `%APPDATA%\GhostPerf\logs\agent.log` and `tray.log`: startup, the control port, session start/stop, relaunches, and any errors or panics. Each file is rotated to `.log.1` once it passes 5 MiB. Check these logs first when something doesn't behave.
-
-Config lives at `%APPDATA%\GhostPerf\agent.toml` (TOML, auto-created with defaults on first run — see `AgentConfig` in `crates/agent_config/src/lib.rs` for every field and what it does), unless a `data` folder exists next to the running exe, in which case everything below lives there instead (portable mode — see Packaging). The SQLite database defaults to `ghostperf.db` in that same folder (`db_path = "ghostperf.db"`; a relative `db_path` is relative to that folder, an absolute one is used as is). On non-Windows dev builds, both (and the `logs` directory) default under the OS temp dir instead, since `%APPDATA%` doesn't exist. Completed sessions older than `retention_days` (and, if `retention_max_db_mb` is set, the oldest ones beyond that size too) are auto-pruned after every recording and when the agent starts; a session still recording is never pruned.
-
-The agent also exposes a plain-text control protocol on a loopback TCP port: one newline-terminated command per connection (`start [label]`, `stop`, `status`, `reload` (re-read `agent.toml` and apply it, even mid-recording), `live [after_ts]` (CPU/RAM/GPU/temps/FPS for the overlay; also what keeps the sampler running with no session active. With a timestamp, it waits up to 1.5 s for a sample newer than that, which is how the overlay and the UI's live view update together), `tail [since_ts]` (the recording session's samples and events not yet written to the database, as one line of JSON; what the UI's live view merges with what's on disk), `save_buffer [label]` (retroactively save the in-memory Flight Recorder ring buffer as a session), `mark [note]` (stamp a manual `bookmark` event into the active session or Flight Recorder buffer), `shutdown`), one line of reply. The port isn't configurable: the OS assigns a free one each time the agent starts, and the agent writes it to `agent.port` next to `agent.toml` (deleted again on clean shutdown). This is what the tray uses, and you can drive it directly for debugging, e.g. from a shell:
-
+Example quick check from a shell:
 ```sh
-PORT=$(cat "$APPDATA/GhostPerf/agent.port")   # on Linux dev builds: $TMPDIR/GhostPerf, usually /tmp/GhostPerf
+PORT=$(cat "$APPDATA/GhostPerf/agent.port")   # on Linux dev builds: $TMPDIR/GhostPerf
 echo "status" | timeout 2 bash -c "exec 3<>/dev/tcp/127.0.0.1/$PORT; cat >&3; cat <&3"
 ```
-
-Only one agent runs at a time: each one takes an exclusive lock on `agent.lock` (same directory) at startup, and a second one prints which port the running agent is on and exits.
-
-## Using the UI
-
-Launch `ghostperf-ui` directly, or click "Open UI" in the tray menu, which brings the window to the front if it's already open; while recording, a newly opened window starts on the recording session. From the command line, `ghostperf-ui --session <id>` opens one session and `ghostperf-ui --live` opens the one recording now (or the list, if nothing is). It reads recordings from the same SQLite database the agent writes to (read-only except for the rename/delete actions below), so it works with the agent stopped entirely. While the agent runs, the top bar also shows its state: **Start recording**, or **● Recording #N** (opens that session) and **Stop recording**.
-
-- **Sessions** lists every recorded session with its start time, duration, label, peak CPU and number of events (hover the count for which kinds), plus search (by label, date, `#id`, or hardware info) and a **Has events** filter. The session being recorded shows its running time in red with a **●**, and its figures update with each sample. Click a row to open it; the **⋯** at the start of each row has Open, Compare…, Rename (in place) and Delete (a dialog asks first).
-- **Watching a session live:** opening the session that's recording shows it as it records, about a second behind (the agent writes to disk only every 10 s; the rest comes straight from the agent). The charts follow the last 5 minutes; pan or zoom one to look back, click **Bookmark** to stamp a manual marker at the current instant, and **▶ Jump to live** to follow again. When the recording stops, the view picks up the Event Log entries matched to it and shows the whole session.
-- **Session detail** opens with the session's name, when it ran and how long (hover for the machine's OS/CPU/RAM/GPU `host_info`), then a row of headline figures: average and peak CPU, peak memory, disk, network, GPU, average FPS (with worst 1% low on hover when ETW FPS is active), peak temperature, and how many events (stalls, spikes, frametime spikes, throttling, bookmarks, sleep gaps, Event Log entries; hover for the breakdown). Below them, charts of CPU, memory, disk and network; **GPU**, **FPS**, **CPU speed**, **Disk queue**, **Temperature**, **Context switches** and **Page faults** are one click away in the row of toggles above the charts, which the viewer remembers until it's closed (a toggle is greyed out, with the reason on hover, when the session didn't record that figure; see "Temperatures" below). Events are marked on every chart as coloured vertical lines, with a key beside the toggles, and listed in a filterable **Events** table underneath showing each event's wall-clock time, kind, value and formatted detail (including Windows Event Log messages) — click any row to zoom the charts around it and filter the process list to ±10 s. Tick **Per core** on the CPU chart for a line per logical processor, and hover one to see which (CPU 0, CPU 1, … as in Task Manager). Left-drag pans a chart, right-drag box-zooms it (all of them stay in sync); drag across the **Timeline** strip under them to pick a time range, which filters the process list underneath (or click **Use visible chart range**). The **Processes** list captures the busiest processes by CPU, memory and disk I/O (showing the top ten by default; **Show all** for the rest), supports clicking any column header to sort, scrolls horizontally on narrow windows, and shows peak disk I/O plus start→end growth deltas (`Δ Mem`, `Δ Hdl`, `Δ Thr`) to spot leaks; its CPU is a share of the whole machine (the raw per-core value `sysinfo` reports can exceed 100% per process; see `planning/DONE-TODO.md` Phase 1). **Actions** at the top right renames, exports to CSV or JSON (to `exports\session-<id>.csv` or `.json` in the data folder, with **Show in folder** afterwards), or deletes the session.
-- **Compare** compares any two sessions side by side with `avg` / `p50` / `p95` / `max` metric distributions, color-coded `B − A` deltas, hardware/OS diff warnings, event/stall counts, and per-process peak shifts matched by executable name across runs.
-- **Settings** edits `agent.toml` (sampling, buffering, retention days and optional max database size, stall/spike/frametime/temperature thresholds, Event Log correlation, passive ETW FPS, Flight Recorder ring-buffer mode and global hotkeys), manages Windows startup, and configures and controls the live **In-Game Overlay** (`overlay.toml` — Show/Stop, Move/Lock, opacity, corner, monitor, margin, refresh interval, history sparklines, and toggle hotkey). Saving applies changes live to the running agent, tray hotkeys, and overlay right away, including mid-recording.
-
-### Temperatures
-
-GhostPerf records temperatures without shipping or loading any kernel driver:
-- **GPU temperature**, for each graphics card, the same reading Task Manager shows. NVIDIA and AMD cards report it; integrated Intel graphics usually don't.
-- **CPU die temperature** (optional pass-through): read automatically when [HWiNFO64](https://www.hwinfo.com/) (with Shared Memory Support enabled) or [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor) / OpenHardwareMonitor (WMI) is running alongside GhostPerf.
-- **ACPI thermal zones** ("Board"): a motherboard or chassis sensor, never the CPU itself. Many desktop motherboards report a fixed placeholder here instead of a real temperature (27.85 °C is a common one). The detail view points out a sensor that never changed during a recording.
-- **CPU speed and throttling**: the effective clock and how much the CPU is currently allowed to run (100% when nothing holds it back). A CPU slowing itself down under load is how a heat or power problem shows up, even without a CPU temperature sensor. Windows doesn't say whether heat or power is the cause.
-
-Two kinds of thermal event are marked on the charts: `temp_spike` marks a CPU, GPU, or board sensor reaching its configured threshold in Settings (90 °C, 85 °C, and 80 °C by default), once per crossing with hysteresis; `cpu_throttle` marks the CPU starting to be limited.
-
-## Using the overlay
-
-Tick "Show Overlay" in the tray menu or click **Show Overlay** in UI Settings (unticking / **Stop Overlay** closes it cleanly). It shows live CPU, RAM, GPU, and (when passive ETW FPS tracking is active) FPS, each as a bar that turns amber from 70% and red from 90% with optional history sparklines underneath, plus CPU/GPU temperatures beside their rows and the board temperature at the bottom (`—` or hidden where the machine has none; see "Temperatures" above), in a small rounded panel: a click-through, always-on-top window with no border, taskbar button or Alt-Tab entry, so it never steals input or focus from whatever's running underneath it — including a game. It stays on top of borderless/windowed-fullscreen games, including ones whose own window is always-on-top; it can't draw over a game in *exclusive* fullscreen, so switch the game to borderless fullscreen to see it. It updates as the agent takes each sample, at the same moment as the UI's live view. It doesn't need a recording session running: it asks the agent's `live` command directly, which makes the sampler tick on its own while anything is actually asking for live numbers, and goes back to idle a few seconds after you stop.
-
-Once it's running, the configured global hotkey (`Ctrl+Alt+O` by default) shows/hides it instantly without relaunching — handy for toggling it off for a screenshot or a menu, then back on. Position (corner, monitor, margin), opacity, refresh rate, sparklines, and hotkey all live in `overlay.toml` next to `agent.toml` and can be edited live in UI **Settings** (changes apply immediately over `overlay.port`).
-
-To put it somewhere else, tick "Move Overlay" in the tray menu or click **Move Overlay** in Settings. It gets an orange outline and can be dragged with the mouse; untick / click **Lock Overlay Position** to lock it there, click-through again. The spot is saved to `overlay.toml` as `position = [x, y]` and used on every start instead of the corner; click **Reset saved position** in Settings (or delete that line) to snap back to the corner.
-
-Targeting a monitor other than the first one, and drawing over genuine exclusive-fullscreen games (rather than the borderless/windowed-fullscreen most games default to today) are both best-effort. Passive ETW FPS (`Microsoft-Windows-DXGI` Present events, zero DLL injection) requires membership in Windows' `Performance Log Users` group or running elevated, and stays cleanly dormant otherwise.
-
-## Testing
-
-```sh
-cargo test --workspace
-```
-
-Every phase so far has end-to-end-smoke-tested the agent (and, from Phase 3, the tray supervising it) against a real control-channel session, not just unit tests — see the "Smoke-tested..." notes under each phase in `TODO.md` for exactly what was exercised and on which platform.
