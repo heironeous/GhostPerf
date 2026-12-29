@@ -1,9 +1,3 @@
-// Windowless console on Windows: the overlay's own window is deliberately
-// invisible to Alt-Tab/taskbar (see app.rs::viewport), and there should be
-// no console behind it either — same reasoning as agent/tray/ui, see
-// crates/logging.
-#![cfg_attr(windows, windows_subsystem = "windows")]
-
 mod app;
 mod commands;
 mod history;
@@ -15,13 +9,32 @@ mod readout;
 use global_hotkey::hotkey::HotKey;
 use global_hotkey::GlobalHotKeyManager;
 
-fn main() -> eframe::Result {
+pub fn run() {
     let log_file = logging::init(&agent_config::log_dir(), "overlay");
     log::info!(
         "starting (pid {}, log {})",
         std::process::id(),
         log_file.map_or_else(|| "unavailable".into(), |p| p.display().to_string())
     );
+
+    let lock_path = agent_config::lock_file_path("overlay");
+    let _instance_lock = match agent_config::acquire_instance_lock(&lock_path) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => {
+            log::info!(
+                "another overlay instance is already running ({}); exiting",
+                lock_path.display()
+            );
+            return;
+        }
+        Err(e) => {
+            log::error!(
+                "fatal: failed to open overlay lock {}: {e}",
+                lock_path.display()
+            );
+            std::process::exit(1);
+        }
+    };
 
     let config_path = agent_config::OverlayConfig::default_config_path();
     let config = agent_config::OverlayConfig::load_or_default(&config_path).unwrap_or_default();
@@ -49,7 +62,7 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
 
-    eframe::run_native(
+    let res = eframe::run_native(
         "GhostPerf Overlay",
         options,
         Box::new(move |cc| {
@@ -72,11 +85,15 @@ fn main() -> eframe::Result {
                 poller,
             )))
         }),
-    )
+    );
+    if let Err(e) = res {
+        log::error!("fatal: {e}");
+        std::process::exit(1);
+    }
 }
 
 /// DX12 instead of wgpu's Vulkan-first default on Windows, for the same
-/// driver-crash reason as `crates/ui/src/main.rs::wgpu_options` (read that
+/// driver-crash reason as `crates/ui/src/lib.rs::wgpu_options` (read that
 /// first). This version has one more requirement: DX12's default swapchain
 /// is made straight from the HWND, and that kind has no transparent
 /// `CompositeAlphaMode`. The overlay would render opaque, which is why a

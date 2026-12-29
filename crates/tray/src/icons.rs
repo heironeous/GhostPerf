@@ -73,6 +73,14 @@ fn decode_png(bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), png::DecodingError> {
     Ok((buf, info.width, info.height))
 }
 
+/// Verifies that both tray icon resources (idle = ID 1, recording = ID 2) are
+/// embedded in the current executable. Called from `crates/ghostperf` tests,
+/// where `build.rs` embeds the Windows icon resources.
+#[cfg(windows)]
+pub fn embedded_icons_loadable() -> bool {
+    from_resource(IDLE_RESOURCE_ID).is_some() && from_resource(RECORDING_RESOURCE_ID).is_some()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -118,22 +126,7 @@ mod tests {
 
     #[test]
     fn both_icons_construct() {
-        // On Windows this goes through the embedded resources (the test binary
-        // links them too); elsewhere through the PNG fallback.
         let _ = idle_icon();
         let _ = recording_icon();
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn icons_load_from_embedded_exe_resources() {
-        assert!(
-            from_resource(IDLE_RESOURCE_ID).is_some(),
-            "idle icon resource missing"
-        );
-        assert!(
-            from_resource(RECORDING_RESOURCE_ID).is_some(),
-            "recording icon resource missing"
-        );
     }
 }

@@ -1,25 +1,19 @@
-; GhostPerf installer (NSIS). Part of Phase 5 — see TODO.md.
+; GhostPerf installer (NSIS).
 ;
-; Build with (after a release build has produced the four exes):
+; Build with (after a release build has produced target\release\GhostPerf.exe):
 ;   makensis /INPUTCHARSET UTF8 /DPRODUCT_VERSION=<version> installer\ghostperf.nsi
-; `build.ps1 -Package` does both steps. See AGENTS.md for how this is
-; compile-checked (and, with a cross-compiled release build, fully built
-; into a real installer.exe) without a Windows machine, since `makensis`
-; itself runs fine on Linux — it's the result that's Windows-only.
+; `build.ps1 -Package` does both steps.
 ;
 ; Installs per-user under %LocalAppData%\Programs\GhostPerf — no admin
-; prompt, consistent with the agent itself running non-elevated (see
-; TODO.md Phase 8). Every registry write below is HKCU for the same
-; reason: HKLM needs admin, and there's nothing here that requires
-; machine-wide installation.
+; prompt, consistent with the agent itself running non-elevated. Every
+; registry write below is HKCU for the same reason.
 
 !define PRODUCT_NAME "GhostPerf"
 !define PRODUCT_PUBLISHER "GhostPerf"
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${PRODUCT_NAME}"
-; Must match crates/tray/src/autostart/format.rs::VALUE_NAME and RUN_SUBKEY
-; exactly: this is the same value the tray's own "Start with Windows"
-; checkbox reads/writes, so toggling it off in the tray after an installed
-; run removes exactly what this installer wrote, and vice versa.
+; Must match crates/agent_config/src/autostart/format.rs::VALUE_NAME and
+; RUN_SUBKEY exactly so toggling "Start with Windows" in the tray or UI
+; Settings manages the exact same registry entry this installer creates.
 !define RUN_SUBKEY "Software\Microsoft\Windows\CurrentVersion\Run"
 !define RUN_VALUE_NAME "GhostPerf"
 
@@ -30,8 +24,7 @@
 !endif
 
 ; Binaries/assets are resolved relative to this script's own directory
-; (installer\), not the caller's working directory, so it builds the same
-; way regardless of where `makensis` is invoked from.
+; (installer\), not the caller's working directory.
 !define REPO_ROOT "${__FILEDIR__}\.."
 !define RELEASE_DIR "${REPO_ROOT}\target\release"
 
@@ -46,7 +39,7 @@ Unicode true
 !include "MUI2.nsh"
 !define MUI_ICON "${REPO_ROOT}\assets\icon\ghostperf.ico"
 !define MUI_UNICON "${REPO_ROOT}\assets\icon\ghostperf.ico"
-!define MUI_FINISHPAGE_RUN "$INSTDIR\ghostperf-tray.exe"
+!define MUI_FINISHPAGE_RUN "$INSTDIR\GhostPerf.exe"
 !define MUI_FINISHPAGE_RUN_TEXT "Start GhostPerf now"
 
 !insertmacro MUI_PAGE_WELCOME
@@ -60,32 +53,37 @@ Unicode true
 !insertmacro MUI_LANGUAGE "English"
 
 Section "Install"
-  ; Replacing a running install (first install or upgrade over itself):
-  ; force-close so `File` below can overwrite the exes. Best-effort —
+  ; Replacing a running install (including upgrading over a pre-1.0 four-exe
+  ; install): force-close so `File` below can overwrite cleanly. Best-effort —
   ; `/IM` on a process that isn't running is a silent no-op, not an error.
+  nsExec::Exec 'taskkill /F /IM GhostPerf.exe'
   nsExec::Exec 'taskkill /F /IM ghostperf-tray.exe'
   nsExec::Exec 'taskkill /F /IM ghostperf-agent.exe'
   nsExec::Exec 'taskkill /F /IM ghostperf-ui.exe'
   nsExec::Exec 'taskkill /F /IM ghostperf-overlay.exe'
 
+  ; Clean up legacy pre-1.0 executables if upgrading in place.
+  Delete "$INSTDIR\ghostperf-agent.exe"
+  Delete "$INSTDIR\ghostperf-tray.exe"
+  Delete "$INSTDIR\ghostperf-ui.exe"
+  Delete "$INSTDIR\ghostperf-overlay.exe"
+
   SetOutPath "$INSTDIR"
-  File "${RELEASE_DIR}\ghostperf-agent.exe"
-  File "${RELEASE_DIR}\ghostperf-tray.exe"
-  File "${RELEASE_DIR}\ghostperf-ui.exe"
-  File "${RELEASE_DIR}\ghostperf-overlay.exe"
+  File "${RELEASE_DIR}\GhostPerf.exe"
 
   CreateDirectory "$SMPROGRAMS\${PRODUCT_NAME}"
-  CreateShortcut "$SMPROGRAMS\${PRODUCT_NAME}\GhostPerf.lnk" "$INSTDIR\ghostperf-tray.exe"
-  CreateShortcut "$SMPROGRAMS\${PRODUCT_NAME}\GhostPerf Session Viewer.lnk" "$INSTDIR\ghostperf-ui.exe"
+  CreateShortcut "$SMPROGRAMS\${PRODUCT_NAME}\GhostPerf.lnk" "$INSTDIR\GhostPerf.exe"
+  ; Icon index 2 = 3rd embedded icon resource (ID 3 = ghostperf-ui.ico).
+  CreateShortcut "$SMPROGRAMS\${PRODUCT_NAME}\GhostPerf Session Viewer.lnk" "$INSTDIR\GhostPerf.exe" "--ui" "$INSTDIR\GhostPerf.exe" 2
   CreateShortcut "$SMPROGRAMS\${PRODUCT_NAME}\Uninstall GhostPerf.lnk" "$INSTDIR\uninstall.exe"
 
-  WriteRegStr HKCU "${RUN_SUBKEY}" "${RUN_VALUE_NAME}" '"$INSTDIR\ghostperf-tray.exe"'
+  WriteRegStr HKCU "${RUN_SUBKEY}" "${RUN_VALUE_NAME}" '"$INSTDIR\GhostPerf.exe"'
 
   WriteUninstaller "$INSTDIR\uninstall.exe"
   WriteRegStr HKCU "${UNINST_KEY}" "DisplayName" "${PRODUCT_NAME}"
   WriteRegStr HKCU "${UNINST_KEY}" "UninstallString" '"$INSTDIR\uninstall.exe"'
   WriteRegStr HKCU "${UNINST_KEY}" "InstallLocation" "$INSTDIR"
-  WriteRegStr HKCU "${UNINST_KEY}" "DisplayIcon" "$INSTDIR\ghostperf-tray.exe"
+  WriteRegStr HKCU "${UNINST_KEY}" "DisplayIcon" "$INSTDIR\GhostPerf.exe"
   WriteRegStr HKCU "${UNINST_KEY}" "DisplayVersion" "${PRODUCT_VERSION}"
   WriteRegStr HKCU "${UNINST_KEY}" "Publisher" "${PRODUCT_PUBLISHER}"
   WriteRegDWORD HKCU "${UNINST_KEY}" "NoModify" 1
@@ -93,16 +91,16 @@ Section "Install"
 SectionEnd
 
 Section "Uninstall"
-  ; Force-close rather than asking the agent to shut down cleanly over the
-  ; control channel: NSIS has no TCP client, and the user uninstalling
-  ; has already decided they don't want this session. A recording in
-  ; progress is recovered as "orphaned" the way any unclean exit is (see
-  ; TODO.md Phase 1) — it just never gets this one.
+  ; Force-close all GhostPerf roles (tray, agent, UI, overlay) before removing
+  ; the executable. Any in-progress recording is recovered as orphaned if the
+  ; user later reinstalls.
+  nsExec::Exec 'taskkill /F /IM GhostPerf.exe'
   nsExec::Exec 'taskkill /F /IM ghostperf-tray.exe'
   nsExec::Exec 'taskkill /F /IM ghostperf-agent.exe'
   nsExec::Exec 'taskkill /F /IM ghostperf-ui.exe'
   nsExec::Exec 'taskkill /F /IM ghostperf-overlay.exe'
 
+  Delete "$INSTDIR\GhostPerf.exe"
   Delete "$INSTDIR\ghostperf-agent.exe"
   Delete "$INSTDIR\ghostperf-tray.exe"
   Delete "$INSTDIR\ghostperf-ui.exe"
@@ -118,11 +116,8 @@ Section "Uninstall"
   DeleteRegValue HKCU "${RUN_SUBKEY}" "${RUN_VALUE_NAME}"
   DeleteRegKey HKCU "${UNINST_KEY}"
 
-  ; Deliberately not removed: %APPDATA%\GhostPerf (config, database, logs)
-  ; — uninstalling the program shouldn't silently delete recorded sessions
-  ; the user might reinstall to get back to. The uninstaller tells them so.
-  ; Keep strings ASCII: without /INPUTCHARSET UTF8 (build.ps1 passes it, a
-  ; hand-run makensis may not), makensis reads this file in the system's ANSI
-  ; code page, and a UTF-8 em dash here once showed up as "â€”".
+  ; Deliberately not removed: %APPDATA%\GhostPerf (config, database, logs).
+  ; Keep strings ASCII so a hand-run makensis without /INPUTCHARSET UTF8 never
+  ; mangles punctuation.
   MessageBox MB_OK "GhostPerf has been removed. Your recordings and settings in %APPDATA%\GhostPerf were kept. Delete that folder by hand if you don't want them."
 SectionEnd

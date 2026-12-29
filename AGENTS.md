@@ -83,10 +83,10 @@ This is how the PDH counters (Phase 2), the registry autostart (Phase 3, later m
 CC_x86_64_pc_windows_gnu=x86_64-w64-mingw32-gcc cargo build --workspace --release --target x86_64-pc-windows-gnu
 ```
 
-This produces real `target/x86_64-pc-windows-gnu/release/ghostperf-{agent,tray,ui,overlay}.exe` — genuine PE executables (confirm with the `MZ`/`PE\0\0` header check, or `objdump -p` for the subsystem/resource directory) that just can't be *run* here. Two things this unlocks:
+This produces a real `target/x86_64-pc-windows-gnu/release/GhostPerf.exe` — a genuine PE executable (confirm with the `MZ`/`PE\0\0` header check, or `objdump -p` for the subsystem/resource directory) that just can't be *run* here. Two things this unlocks:
 
-- **Building the installer for real**, not just checking the `.nsi` syntax: `makensis` needs the exes to exist at compile time (`File` embeds them), so point it at a `target/release/` that actually has them — e.g. `cp target/x86_64-pc-windows-gnu/release/*.exe target/release/` first, matching the layout `build.ps1 -Package` expects on a real Windows build. Then `makensis -INPUTCHARSET UTF8 -DPRODUCT_VERSION=x.y.z installer/ghostperf.nsi` (note: `-`, not `/`, on this Linux build of NSIS; both work on Windows. `INPUTCHARSET UTF8` matches what `build.ps1` passes: the script is UTF-8, and without it any non-ASCII string is mis-decoded) produces a real `GhostPerf-Setup-x.y.z.exe`, checkable the same way as the other exes. This is strictly more verification than a syntax check — a script with a wrong path or a missing file fails here exactly like it would on Windows.
-- **Exercising agent-only features against the real binary** instead of only `cargo test`: copy `ghostperf-agent` somewhere and run it directly (`APPDATA=/tmp/scratch ./ghostperf-agent`) to smoke-test things like portable-mode detection (create a `data` folder next to the copied exe first) or crash recovery (`kill -9` it mid-session, restart, check the log and the DB) against the actual release artifact, not just the logic in isolation.
+- **Building the installer for real**, not just checking the `.nsi` syntax: `makensis` needs `GhostPerf.exe` to exist at compile time (`File` embeds it), so point it at a `target/release/` that actually has it — e.g. `cp target/x86_64-pc-windows-gnu/release/GhostPerf.exe target/release/` first, matching the layout `build.ps1 -Package` expects on a real Windows build. Then `makensis -INPUTCHARSET UTF8 -DPRODUCT_VERSION=x.y.z installer/ghostperf.nsi` (note: `-`, not `/`, on this Linux build of NSIS; both work on Windows. `INPUTCHARSET UTF8` matches what `build.ps1` passes: the script is UTF-8, and without it any non-ASCII string is mis-decoded) produces a real `GhostPerf-Setup-x.y.z.exe`, checkable the same way as `GhostPerf.exe`. This is strictly more verification than a syntax check — a script with a wrong path or a missing file fails here exactly like it would on Windows.
+- **Exercising agent-only features against the real binary** instead of only `cargo test`: copy `GhostPerf` somewhere and run it directly (`APPDATA=/tmp/scratch ./GhostPerf --agent`) to smoke-test things like portable-mode detection (create a `data` folder next to the copied exe first) or crash recovery (`kill -9` it mid-session, restart, check the log and the DB) against the actual release artifact, not just the logic in isolation.
 
 `build.ps1 -Package` itself can't be run here at all — there's no PowerShell in this container, and installing one isn't something to do without asking (it reaches outside the repo). Review `.ps1` changes carefully by eye instead, the same way `build.ps1` itself was reviewed before its first real Windows run found a real bug in it (see TODO.md Phase 1) — this script already has a scar for exactly the kind of mistake eyeballing can still catch (PowerShell's array-unwrapping-a-single-result gotcha) and likely has others nothing here will reveal.
 
@@ -98,7 +98,7 @@ The tray has no visible window on its own — just a tray icon via `tray-icon`/`
 Xvfb :98 -screen 0 1280x1024x24 &
 eval "$(DISPLAY=:98 dbus-launch --sh-syntax)"
 DISPLAY=:98 DBUS_SESSION_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" APPDATA=/tmp/scratch-appdata \
-    ./target/debug/ghostperf-tray
+    ./target/debug/GhostPerf
 ```
 
 This is enough to exercise supervision, the control-channel client, and the autostart file logic for real (confirm via `ps aux` for the spawned agent process, and by talking to the control port directly as in the README). It does *not* exercise actual icon rendering or real mouse clicks on the menu — that still needs a real desktop or a real Windows machine.
@@ -121,7 +121,7 @@ Xvfb :97 -screen 0 1280x1024x24 &
 eval "$(DISPLAY=:97 dbus-launch --sh-syntax)"
 mkdir -p /tmp/xdgrt && chmod 700 /tmp/xdgrt   # silences a winit warning, harmless either way
 XDG_RUNTIME_DIR=/tmp/xdgrt DISPLAY=:97 DBUS_SESSION_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" APPDATA=/tmp/scratch-appdata \
-    ./target/debug/ghostperf-ui &
+    ./target/debug/GhostPerf --ui &
 WIN=$(DISPLAY=:97 xdotool search --name "GhostPerf" | head -1)
 DISPLAY=:97 xdotool mousemove --window "$WIN" <x> <y> click 1   # drive it like a user would
 DISPLAY=:97 import -window "$WIN" /tmp/shot.png                  # then look
@@ -149,16 +149,16 @@ On a real Windows machine that's also someone's working desktop (as for Phase 7)
 
 - **Capture with `PrintWindow(hwnd, hdc, 3)`** (`PW_CLIENTONLY | PW_RENDERFULLCONTENT`; the second flag is what captures a DirectX-rendered window instead of a black box). It captures the window's own content even when other windows cover it. A screen copy (`Graphics.CopyFromScreen`) captures whatever is on top instead, and `SetForegroundWindow` from a background process is refused, so the window can't be reliably raised first.
 - **Input posted as window messages doesn't reach egui.** On the first posted `WM_MOUSEMOVE`, winit calls `TrackMouseEvent`. The real cursor isn't over the window, so Windows sends `WM_MOUSELEAVE` straight away and egui forgets the pointer before the click arrives. Posting move, down and up in one burst didn't help either.
-- **So open the view you need from the command line and drive the agent directly:** `ghostperf-ui --session <id>` or `--live` (Phase 7), with `start`/`stop` sent to the agent's control port. To see below the fold, make the window taller than the page with `SetWindowPos(hwnd, 0, 0, 0, w, h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOMOVE)`, which resizes it without raising it. The window can be taller than the screen.
-- **Use a scratch `APPDATA`** for test agents (`$env:APPDATA = <scratch dir>` before `Start-Process`), so an installed GhostPerf's own agent and tray keep running untouched. To keep a long test recording alive while rebuilding, run a copy of `ghostperf-agent.exe` from outside `target\`.
-- **`cargo test -p ui` doesn't rebuild `target\debug\ghostperf-ui.exe`**, only the test binary. Run `cargo build` before launching, or you're looking at the previous build.
+- **So open the view you need from the command line and drive the agent directly:** `GhostPerf.exe --ui --session <id>` or `--live`, with `start`/`stop` sent to the agent's control port. To see below the fold, make the window taller than the page with `SetWindowPos(hwnd, 0, 0, 0, w, h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOMOVE)`, which resizes it without raising it. The window can be taller than the screen.
+- **Use a scratch `APPDATA`** for test agents (`$env:APPDATA = <scratch dir>` before `Start-Process`), so an installed GhostPerf's own agent and tray keep running untouched. To keep a long test recording alive while rebuilding, run a copy of `GhostPerf.exe --agent` from outside `target\`.
+- **`cargo test -p ui` doesn't rebuild `target\debug\GhostPerf.exe`**, only the test binary. Run `cargo build` before launching, or you're looking at the previous build.
 
 Anything that needs real clicks or drags is then left as "not verified" in `TODO.md` for a run where someone can drive it by hand.
 
-## Observing the windowless binaries (logs)
+## Observing the windowless binary (logs)
 
-On Windows all four binaries (`agent`, `tray`, `ui`, and `overlay`) are GUI-subsystem binaries (`#![cfg_attr(windows, windows_subsystem = "windows")]`), so none of them open or print to a console. Their output goes to `%APPDATA%\GhostPerf\logs\{agent,tray,ui,overlay}.log` (`$TMPDIR/GhostPerf/logs` on Linux, or `./data/logs` in portable mode), with runtime rotation to `.log.1` once a file passes 5 MiB. Read those after a smoke test instead of watching a terminal. Two consequences when testing on Windows:
-- **PowerShell doesn't wait for a GUI binary.** `.\ghostperf-agent.exe` returns immediately and `$LASTEXITCODE` is meaningless. Use `Start-Process … -PassThru -Wait` and `.ExitCode`, or pipe the output (`& .\ghostperf-agent.exe | Out-Null`), which makes PowerShell wait.
+On Windows `GhostPerf.exe` is a GUI-subsystem binary (`#![cfg_attr(windows, windows_subsystem = "windows")]`), so none of its roles (`--tray`, `--agent`, `--ui`, `--overlay`) open or print to a console. Their output goes to `%APPDATA%\GhostPerf\logs\{agent,tray,ui,overlay}.log` (`$TMPDIR/GhostPerf/logs` on Linux, or `./data/logs` in portable mode), with runtime rotation to `.log.1` once a file passes 5 MiB. Read those after a smoke test instead of watching a terminal. Two consequences when testing on Windows:
+- **PowerShell doesn't wait for a GUI binary.** `.\GhostPerf.exe --agent` returns immediately and `$LASTEXITCODE` is meaningless. Use `Start-Process … -PassThru -Wait` and `.ExitCode`, or pipe the output (`& .\GhostPerf.exe --agent | Out-Null`), which makes PowerShell wait.
 - **Log lines are also copied to stderr**, which is discarded when there's no console but shows up when stderr is redirected. So `Start-Process … -RedirectStandardError <file>`, a pipe, or any Linux run still shows everything live.
 
 Use the `log` macros (`log::info!`, `log::warn!`, `log::error!`), never `println!`/`eprintln!`, in non-test code in these binaries, or the output is lost on Windows. Errors that end the process go through `main`'s `log::error!("fatal: …")` and `exit(1)`, not a `Result` returned from `main`, for the same reason.

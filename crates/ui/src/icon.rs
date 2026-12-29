@@ -55,6 +55,13 @@ pub fn apply(cc: &eframe::CreationContext<'_>) {
     let _ = cc;
 }
 
+/// Verifies that the UI window icon (resource ID 3) is embedded in the current
+/// executable. Called from `crates/ghostperf` tests, where `build.rs` embeds it.
+#[cfg(windows)]
+pub fn embedded_ui_icon_loadable() -> bool {
+    windows_impl::resource_exists()
+}
+
 #[cfg(windows)]
 mod windows_impl {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -63,13 +70,33 @@ mod windows_impl {
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
     use windows::Win32::UI::WindowsAndMessaging::{
-        LoadImageW, SendMessageW, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR, SM_CXICON,
-        SM_CXSMICON, SM_CYICON, SM_CYSMICON, WM_SETICON,
+        DestroyIcon, LoadImageW, SendMessageW, HICON, ICON_BIG, ICON_SMALL, IMAGE_ICON,
+        LR_DEFAULTCOLOR, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, WM_SETICON,
     };
 
-    /// `build.rs` embeds `ghostperf-ui.ico` with `set_icon`, which is
-    /// resource ID 1 (as for the tray's idle icon).
-    const RESOURCE_ID: usize = 1;
+    /// `crates/ghostperf/build.rs` embeds `ghostperf-ui.ico` as resource ID 3
+    /// (ID 1 is the main/tray idle icon, ID 2 is the tray recording icon).
+    const RESOURCE_ID: usize = 3;
+
+    pub fn resource_exists() -> bool {
+        unsafe {
+            let Ok(module) = GetModuleHandleW(None) else {
+                return false;
+            };
+            let Ok(handle) = LoadImageW(
+                Some(HINSTANCE(module.0)),
+                PCWSTR(RESOURCE_ID as *const u16),
+                IMAGE_ICON,
+                32,
+                32,
+                LR_DEFAULTCOLOR,
+            ) else {
+                return false;
+            };
+            let _ = DestroyIcon(HICON(handle.0));
+            true
+        }
+    }
 
     pub fn set_from_resource(cc: &eframe::CreationContext<'_>) -> anyhow::Result<()> {
         let RawWindowHandle::Win32(handle) = cc.window_handle()?.as_raw() else {

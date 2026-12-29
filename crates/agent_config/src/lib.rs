@@ -12,7 +12,10 @@ pub use control_port::{
     overlay_port_file_path, port_file_path, read_port_file, remove_port_file, send_command,
     write_port_file, AgentStatus, OverlayStatus,
 };
-pub use instance_lock::acquire_instance_lock;
+pub use instance_lock::{
+    acquire_instance_lock, is_instance_lock_held, lock_file_path, pid_file_path, read_pid_file,
+    remove_pid_file, write_pid_file,
+};
 pub use overlay_config::{
     OverlayConfig, OverlayCorner, OVERLAY_EDIT_OFF, OVERLAY_EDIT_ON, OVERLAY_RELOAD,
     OVERLAY_SHUTDOWN, OVERLAY_STATUS,

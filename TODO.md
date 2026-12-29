@@ -11,15 +11,16 @@
 
 ## How GhostPerf Fits Together (Architecture)
 
-GhostPerf splits its job across four small, fast native Windows apps that share one local database file (`ghostperf.db`) and coordinate over local-only connections (nothing ever leaves your PC):
+GhostPerf ships as a **single native Windows executable (`GhostPerf.exe`)** that dispatches into four isolated lightweight processes via CLI flags (`--tray` default, `--agent`, `--ui`, `--overlay`). All roles share one local database file (`ghostperf.db`) and coordinate over local-only connections and OS file locks (nothing ever leaves your PC):
 
 | Component | What it does | Tech stack & why |
 |---|---|---|
-| **Agent** (`crates/agent`) | Quietly collects CPU, RAM, disk, network, GPU, temperature, FPS, and Event Log data in the background and saves recordings. | Rust (`windows` crate for PDH/D3DKMT/WinEvt/ETW, `sysinfo`, `rusqlite`) — tiny native binary with no runtime/GC and near-zero idle overhead. |
-| **Tray** (`crates/tray`) | Lives in the Windows system tray to start/stop recordings, manage global hotkeys, launch the UI/overlay, and restart the agent if it ever crashes. | Rust (`tray-icon` + `tao`) — minimal always-running supervisor. |
-| **UI** (`crates/ui`) | The Session Viewer window for browsing recordings, watching live charts, comparing two sessions, and changing Settings. | Rust (`egui` / `eframe`, `egui_plot`, DX12/GL on Windows) — responsive native rendering without browser/Electron overhead, sharing database/config code directly with the agent. |
-| **Overlay** (`crates/overlay`) | Optional click-through, always-on-top in-game readout with live usage bars, temperatures, FPS, and history sparklines. | Rust (`egui` / `eframe`, DirectComposition DX12 on Windows) — transparent, non-intrusive window sharing the same stack. |
-| **Shared libraries** | Common database, settings, and logging code used by all four apps so nothing drifts out of sync. | `crates/storage`, `crates/agent_config`, `crates/logging`. |
+| **Unified Launcher** (`crates/ghostperf`) | Single `GhostPerf.exe` binary that dispatches to each role and embeds all Windows icon resources (IDs 1–3) & version info. | Rust binary crate (`windows_subsystem = "windows"`), linking shared dependencies once for a smaller download and simpler UX. |
+| **Agent** (`crates/agent`, `--agent`) | Quietly collects CPU, RAM, disk, network, GPU, temperature, FPS, and Event Log data in the background and saves recordings. | Rust (`windows` crate for PDH/D3DKMT/WinEvt/ETW, `sysinfo`, `rusqlite`) — tiny native footprint with near-zero idle overhead. |
+| **Tray** (`crates/tray`, default / `--tray`) | Lives in the Windows system tray to start/stop recordings, manage global hotkeys, launch UI/overlay, and restart the agent if it ever crashes. | Rust (`tray-icon` + `tao`) — minimal always-running supervisor using OS file locks (`agent.lock`, `ui.lock` + `ui.pid`) instead of process-name scans. |
+| **UI** (`crates/ui`, `--ui`) | The Session Viewer window for browsing recordings, watching live charts, comparing two sessions, and changing Settings. | Rust (`egui` / `eframe`, `egui_plot`, DX12/GL on Windows) — responsive native rendering without browser/Electron overhead, freeing all GPU/RAM on close. |
+| **Overlay** (`crates/overlay`, `--overlay`) | Optional click-through, always-on-top in-game readout with live usage bars, temperatures, FPS, and history sparklines. | Rust (`egui` / `eframe`, DirectComposition DX12 on Windows) — transparent, non-intrusive window isolated from the agent and UI. |
+| **Shared libraries** | Common database, settings, instance locks/PIDs, autostart, and logging code used across all roles. | `crates/storage`, `crates/agent_config`, `crates/logging`. |
 
 ### Technical Details: Local Communication & Database Schema
 
@@ -157,3 +158,25 @@ Final reliability fixes and polish across all four apps (accurate FPS frame timi
 - Live ETW FPS capture (`FlushTimer = 1` + QPC `EventHeader.TimeStamp` conversion) against a running DirectX game while elevated or in `Performance Log Users`.
 - Live overlay hotkey/refresh reload and tray hotkey reload in an interactive Windows desktop session.
 - Non-Windows/Linux cross-compilation check (`x86_64-unknown-linux-gnu` / Linux dev container).
+
+---
+
+### v1.0.0 — Single Unified Executable (`GhostPerf.exe`) (2026-12-29)
+
+Merged the four separate `.exe` binaries (`ghostperf-agent.exe`, `ghostperf-tray.exe`, `ghostperf-ui.exe`, `ghostperf-overlay.exe`) into a single multicall **`GhostPerf.exe`** while keeping each role in its own isolated OS process for crash isolation and zero idle GPU/UI memory overhead:
+
+- [x] **Unified binary launcher & role dispatch (`crates/ghostperf/{Cargo.toml,build.rs,src/main.rs}`, `Cargo.toml`)** — added `crates/ghostperf` (`[[bin]] name = "GhostPerf"`, `windows_subsystem = "windows"`) dispatching default/`--tray`, `--agent`, `--ui [--live | --session <id>]` (also accepting `--live` / `--session` directly), and `--overlay`; embedded all three Windows `.ico` resources (ID 1 = tray idle/Explorer, ID 2 = tray recording, ID 3 = UI window) and bumped workspace version to `1.0.0`. Tests: `ghostperf::tests::{no_args_or_tray_flag_runs_tray, explicit_role_flags_dispatch_correctly, direct_ui_view_flags_route_to_ui, all_three_embedded_icon_resources_load}`.
+- [x] **OS-lock & PID role coordination (`crates/agent_config/src/{instance_lock,autostart/mod}.rs`, `crates/tray/src/{supervisor,open_ui/mod,overlay,lib}.rs`, `crates/ui/src/{lib,icon,views/settings}.rs`, `crates/overlay/src/lib.rs`)** — converted `agent`, `tray`, `ui`, and `overlay` to library crates; added `is_instance_lock_held`, `lock_file_path`, and separate `write_pid_file`/`read_pid_file`/`remove_pid_file` helpers (keeping `.pid` separate from `.lock` so Windows mandatory locking never blocks reads); replaced tray `sysinfo` process-name scans with `agent.lock` + `Child` supervision and `ui.lock` + `ui.pid` focus; added `overlay.lock` single-instance guard; updated `autostart::tray_exe_path()` and all role launchers to invoke `std::env::current_exe()` with role flags; updated UI window icon resource to ID 3. Tests: `agent_config::instance_lock::tests::*`, `tray::supervisor::tests::*`.
+- [x] **Packaging, installer upgrade path & CI (`build.ps1`, `installer/ghostperf.nsi`, `.github/workflows/release.yml`)** — updated `build.ps1` to build, optionally code-sign, and package the single `GhostPerf.exe` (`GhostPerf-portable-1.0.0.zip` and `GhostPerf-Setup-1.0.0.exe`); updated `installer/ghostperf.nsi` to kill/clean up legacy pre-1.0 four-exe installs on upgrade, install `GhostPerf.exe`, create Start Menu shortcuts (`GhostPerf.exe` and `GhostPerf.exe --ui` with icon index 2), and register `HKCU\...\Run\GhostPerf` → `GhostPerf.exe`; updated `.github/workflows/release.yml` release notes.
+
+**v1.0.0 verification (2026-12-29, Windows 11):**
+- `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings` (0 warnings), and `cargo test --workspace` (263 passed, 0 failed across all 8 workspace crates, including `ghostperf::tests::all_three_embedded_icon_resources_load`) all pass.
+- `build.ps1 -Test -Package` succeeded: built `target\release\GhostPerf.exe` (14.67 MB, `FileVersion`/`ProductVersion` = `1.0.0`), ran the full release test suite, produced `dist\GhostPerf-portable-1.0.0.zip` (`GhostPerf.exe` + `data/README.txt`), and compiled `dist\GhostPerf-Setup-1.0.0.exe` (6.80 MB) with NSIS.
+- `.github/scripts/next-version.ps1` dry-run confirmed `Version 1.0.0` (ahead of `v0.4.2`).
+- End-to-end live smoke test against `target\release\GhostPerf.exe` in an isolated scratch `%APPDATA%` verified: `--agent` (`status`, `start`, `mark`, `tail`, `live`, `stop`, `reload`, Flight Recorder `mark` + `save_buffer`, duplicate-agent guard, clean `shutdown`), `--overlay` (`status`, `edit on`/`off`, `reload`, `shutdown`, duplicate-overlay guard), `--ui` (`ui.pid` written, duplicate-UI guard, clean close), tray default launch (auto-spawned `--agent`, duplicate-tray guard, automatic relaunch on a new port after agent exit), and portable mode (`GhostPerf.exe` next to `data\` writing `data\ghostperf.db`).
+
+**v1.0.0 still unverified / needs manual testing:**
+- Running `dist\GhostPerf-Setup-1.0.0.exe` interactively (including upgrading over an existing v0.4.x install to confirm legacy 4 exes are removed, Start Menu *GhostPerf Session Viewer* shortcut displays the violet magnifying-glass icon via icon index 2 and opens the UI, and **Start with Windows** launches `GhostPerf.exe` cleanly on reboot/sign-in).
+- Interactive desktop verification of tray icon right-click menu ("Open UI", "Show Overlay", "Move Overlay", "Start with Windows", "Quit"), double-click on the tray icon focusing an already-open minimized UI window, and clicking the Start Menu *GhostPerf Session Viewer* shortcut twice to verify focus-existing-window behavior.
+- Verifying the Session Viewer title bar / taskbar / Alt-Tab shows the violet magnifying-glass icon (resource ID 3) and the tray switches cleanly between idle (ID 1) and recording red-dot (ID 2) icons at your display's DPI scaling.
+- Non-Windows/Linux compilation check of the new `crates/ghostperf` workspace layout.

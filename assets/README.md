@@ -6,15 +6,14 @@ This folder holds all of GhostPerf's icons and logos.
 
 ## App Icons
 
-GhostPerf ships as four Windows apps. They share the same ghost mark, using distinct background colors and small corner badges so you can tell them apart at a glance (even at tiny taskbar sizes):
+GhostPerf ships as a single **`GhostPerf.exe`** that embeds three icon resources so the app, tray recording indicator, and Session Viewer window remain distinct at a glance (even at tiny taskbar sizes):
 
-| App | Icon file | Appearance |
-|---|---|---|
-| **System Tray** (`ghostperf-tray.exe`) | `icon/ghostperf.ico` | Indigo ghost, no badge. Also used as the main app, installer, and shortcut icon. |
-| **System Tray (while recording)** | `icon/ghostperf-recording.ico` | Indigo ghost with a red recording dot. |
-| **Background Agent** (`ghostperf-agent.exe`) | `icon/ghostperf-agent.ico` | Slate gray ghost with a mint gear badge (the background collector). |
-| **Session Viewer** (`ghostperf-ui.exe`) | `icon/ghostperf-ui.ico` | Violet ghost with an amber magnifying glass badge. |
-| **In-Game Overlay** (`ghostperf-overlay.exe`) | `icon/ghostperf.ico` | Shares the main indigo ghost icon in File Explorer and Task Manager (the overlay itself has no taskbar or Alt-Tab icon by design). |
+| Where it's used | Icon file | Resource ID | Appearance |
+|---|---|---|---|
+| **Main App, Installer & Tray (idle)** | `icon/ghostperf.ico` | `1` (index 0) | Indigo ghost, no badge. Used in File Explorer, the installer, Start Menu, and the idle system tray icon. |
+| **System Tray (while recording)** | `icon/ghostperf-recording.ico` | `2` (index 1) | Indigo ghost with a red recording dot. |
+| **Session Viewer window & shortcut** | `icon/ghostperf-ui.ico` | `3` (index 2) | Violet ghost with an amber magnifying glass badge (shown in the viewer's title bar, taskbar, Alt-Tab, and Start Menu shortcut). |
+| **Background Agent artwork** *(legacy / brand set)* | `icon/ghostperf-agent.ico` | — | Slate gray ghost with a mint gear badge (kept in the brand asset set from the pre-1.0 multi-exe layout). |
 
 ## Logos & Other Files
 
@@ -28,7 +27,7 @@ GhostPerf ships as four Windows apps. They share the same ghost mark, using dist
 > **Tip:** The logo SVGs use live text set in *Segoe UI Bold*, which may look slightly different on systems without that font. Use the `.png` files whenever exact appearance matters.
 
 ### Brand Colors
-- **Tray background:** `#2B3070` → `#13152E`
+- **Tray / main background:** `#2B3070` → `#13152E`
 - **Agent background:** `#4A5263` → `#15181F`
 - **Session Viewer background:** `#6A35A0` → `#1D1038`
 - **Ghost:** `#F3F5FF` · **Accent mint:** `#3DE0B5` (`#12A884` on white) · **Recording red:** `#FF3B52` · **Viewer amber:** `#FFC247`
@@ -38,9 +37,10 @@ GhostPerf ships as four Windows apps. They share the same ghost mark, using dist
 ## Technical Notes & Regenerating Assets
 
 - Each `.ico` file bundles 9 sizes (16–256 px). Sizes 32 px and smaller use the simplified ghost (and at 16–24 px, the gear and magnifying glass simplify into plain colored dots so they stay readable).
-- On Windows, each binary crate's `build.rs` embeds its `.ico` and friendly Task Manager / File Explorer name (`"GhostPerf Tray"`, `"GhostPerf Agent"`, `"GhostPerf"`, and `"GhostPerf Overlay"`) using `winresource`.
-- `crates/ui/src/icon.rs` loads the embedded icon resource at the monitor's exact DPI size (falling back to the compiled-in `ghostperf-ui-256.png` on non-Windows builds).
-- `crates/tray/src/icons.rs` embeds both the idle icon (resource ID 1) and the recording icon (resource ID 2), falling back to `ghostperf[-recording]-32.png` on non-Windows builds.
+- On Windows, `crates/ghostperf/build.rs` embeds `ghostperf.ico` (ID 1), `ghostperf-recording.ico` (ID 2), and `ghostperf-ui.ico` (ID 3) plus version info (`ProductName`/`FileDescription` = `"GhostPerf"`) into `GhostPerf.exe` using `winresource`.
+- `crates/ui/src/icon.rs` loads resource ID 3 at the monitor's exact DPI size (falling back to the compiled-in `ghostperf-ui-256.png` on non-Windows builds).
+- `crates/tray/src/icons.rs` loads resource ID 1 (idle) or ID 2 (recording) at the system small-icon size (falling back to `ghostperf[-recording]-32.png` on non-Windows builds).
+- The NSIS installer (`installer/ghostperf.nsi`) points the *GhostPerf Session Viewer* Start Menu shortcut at `GhostPerf.exe --ui` with icon index `2` (resource ID 3).
 
 All icons and logos are generated from [`build_icons.py`](build_icons.py). To tweak the artwork and regenerate everything:
 
@@ -49,4 +49,4 @@ pip install resvg-py Pillow
 python assets/build_icons.py
 ```
 
-After regenerating, rebuild the Rust workspace — each `build.rs` automatically detects updated `.ico` files.
+After regenerating, rebuild the Rust workspace — `crates/ghostperf/build.rs` automatically detects updated `.ico` files.

@@ -3,10 +3,6 @@ name = "overlay"
 version.workspace = true
 edition.workspace = true
 
-[[bin]]
-name = "ghostperf-overlay"
-path = "src/main.rs"
-
 [dependencies]
 agent_config = { path = "../agent_config" }
 anyhow = "1.0.104"
@@ -15,12 +11,6 @@ egui = "0.37.0"
 global-hotkey = "0.10.0"
 log = "0.4.35"
 logging = { path = "../logging" }
-
-# Embeds assets/icon/ghostperf.ico into the exe (see build.rs) — the overlay
-# reuses the main brand icon rather than a new one, since it has no
-# taskbar/Alt-Tab presence by design (see TODO.md Phase 6).
-[target.'cfg(windows)'.build-dependencies]
-winresource = "0.1.34"
 
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6.2"

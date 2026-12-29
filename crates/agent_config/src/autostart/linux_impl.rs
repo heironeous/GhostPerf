@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use super::tray_exe_path;
 
-const DESKTOP_FILE_NAME: &str = "ghostperf-tray.desktop";
+const DESKTOP_FILE_NAME: &str = "ghostperf.desktop";
 
 fn autostart_dir_in(config_home: &Path) -> PathBuf {
     config_home.join("autostart")

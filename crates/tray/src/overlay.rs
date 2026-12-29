@@ -10,10 +10,6 @@ use std::time::{Duration, Instant};
 use agent_config::{OverlayStatus, OVERLAY_EDIT_OFF, OVERLAY_EDIT_ON, OVERLAY_SHUTDOWN};
 use anyhow::Context;
 
-use crate::paths::sibling_exe;
-
-const OVERLAY_PROCESS_NAME: &str = "ghostperf-overlay";
-
 #[derive(Default)]
 pub struct OverlayHandle {
     child: Option<Child>,
@@ -102,8 +98,8 @@ impl OverlayHandle {
             self.forget();
             return Ok(false);
         }
-        let path = sibling_exe(OVERLAY_PROCESS_NAME)?;
-        self.child = Some(std::process::Command::new(path).spawn()?);
+        let exe = std::env::current_exe()?;
+        self.child = Some(std::process::Command::new(exe).arg("--overlay").spawn()?);
         self.editing = false;
         Ok(true)
     }

@@ -1,6 +1,6 @@
-//! "Start with Windows" toggle shared by `ghostperf-tray` and `ghostperf-ui`
-//! (Settings). Always targets the sibling `ghostperf-tray` binary regardless
-//! of which GhostPerf binary calls it.
+//! "Start with Windows" toggle shared by the tray and UI Settings.
+//! Always targets the current `GhostPerf` executable (which launches the tray
+//! by default when started with no arguments).
 
 mod format;
 #[cfg(not(target_os = "windows"))]
@@ -15,14 +15,10 @@ pub use windows_impl::{disable, enable, is_enabled};
 
 use std::path::PathBuf;
 
-/// Path to the sibling `ghostperf-tray` binary that Windows should launch at
-/// logon. All four binaries live in the same directory in both installed and
-/// portable layouts, so resolving from `current_exe()` works whether called
-/// from the tray or from the UI's Settings screen.
+/// Path to the `GhostPerf` executable that Windows should launch at logon.
+/// Because all roles (tray, agent, UI, overlay) live in one binary whose
+/// default no-argument mode is the tray, `current_exe()` is always the exact
+/// binary to register regardless of which role calls this.
 pub(crate) fn tray_exe_path() -> anyhow::Result<PathBuf> {
-    let exe = std::env::current_exe()?;
-    let dir = exe
-        .parent()
-        .ok_or_else(|| anyhow::anyhow!("executable path has no parent directory"))?;
-    Ok(dir.join(format!("ghostperf-tray{}", std::env::consts::EXE_SUFFIX)))
+    Ok(std::env::current_exe()?)
 }

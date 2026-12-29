@@ -1,8 +1,3 @@
-// Windowless on Windows: no console window to close by accident (which
-// used to kill the agent with no clean shutdown). All output goes to
-// `agent.log` through the `logging` crate instead.
-#![cfg_attr(windows, windows_subsystem = "windows")]
-
 mod core;
 mod eventlog;
 mod fps;
@@ -25,37 +20,37 @@ use agent_config::AgentConfig;
 use anyhow::Context;
 use storage::Store;
 
-pub fn now_millis() -> i64 {
+pub(crate) fn now_millis() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as i64
 }
 
-fn main() {
+pub fn run() {
     let log_file = logging::init(&agent_config::log_dir(), "agent");
     log::info!(
         "starting (pid {}, log {})",
         std::process::id(),
         log_file.map_or_else(|| "unavailable".into(), |p| p.display().to_string())
     );
-    // Returning the error from `main` would print it to a stderr that
-    // doesn't exist in a windowless process, so log it before exiting.
-    if let Err(e) = run() {
+    // Returning an error from `main` would print to a stderr that doesn't exist
+    // in a windowless Windows binary, so log it before exiting.
+    if let Err(e) = run_inner() {
         log::error!("fatal: {e:#}");
         std::process::exit(1);
     }
     log::info!("exited cleanly");
 }
 
-fn run() -> anyhow::Result<()> {
+fn run_inner() -> anyhow::Result<()> {
     let config_path = AgentConfig::default_config_path();
     let config = AgentConfig::load_or_default(&config_path)?;
     let db_path = config.resolved_db_path();
 
     // Must come before opening the store: a second agent would otherwise
     // close the first one's in-progress session as "orphaned" below.
-    let lock_path = agent_config::data_dir().join("agent.lock");
+    let lock_path = agent_config::lock_file_path("agent");
     let Some(_instance_lock) = agent_config::acquire_instance_lock(&lock_path)
         .with_context(|| format!("failed to open instance lock {}", lock_path.display()))?
     else {

@@ -27,35 +27,29 @@ mod tests {
 
     #[test]
     fn run_value_wraps_the_path_in_quotes() {
-        let path = PathBuf::from(r"C:\Program Files\GhostPerf\ghostperf-tray.exe");
+        let path = PathBuf::from(r"C:\Program Files\GhostPerf\GhostPerf.exe");
         assert_eq!(
             run_value_for(&path),
-            r#""C:\Program Files\GhostPerf\ghostperf-tray.exe""#
+            r#""C:\Program Files\GhostPerf\GhostPerf.exe""#
         );
     }
 
     #[test]
     fn matches_current_accepts_quoted_and_unquoted_values() {
-        let path = PathBuf::from(r"C:\GhostPerf\ghostperf-tray.exe");
-        assert!(matches_current(
-            r#""C:\GhostPerf\ghostperf-tray.exe""#,
-            &path
-        ));
-        assert!(matches_current(r"C:\GhostPerf\ghostperf-tray.exe", &path));
+        let path = PathBuf::from(r"C:\GhostPerf\GhostPerf.exe");
+        assert!(matches_current(r#""C:\GhostPerf\GhostPerf.exe""#, &path));
+        assert!(matches_current(r"C:\GhostPerf\GhostPerf.exe", &path));
     }
 
     #[test]
     fn matches_current_is_case_insensitive() {
-        let path = PathBuf::from(r"C:\GhostPerf\ghostperf-tray.exe");
-        assert!(matches_current(
-            r#""c:\ghostperf\GHOSTPERF-TRAY.EXE""#,
-            &path
-        ));
+        let path = PathBuf::from(r"C:\GhostPerf\GhostPerf.exe");
+        assert!(matches_current(r#""c:\ghostperf\GHOSTPERF.EXE""#, &path));
     }
 
     #[test]
     fn matches_current_rejects_a_different_path() {
-        let path = PathBuf::from(r"C:\GhostPerf\ghostperf-tray.exe");
+        let path = PathBuf::from(r"C:\GhostPerf\GhostPerf.exe");
         assert!(!matches_current(r#""C:\Other\thing.exe""#, &path));
     }
 }

@@ -1,13 +1,7 @@
-// Windowless on Windows: as a console program the tray owned a console
-// window, and closing it killed the tray and the agent (which inherited
-// it) with no clean shutdown. Output goes to `tray.log` instead.
-#![cfg_attr(windows, windows_subsystem = "windows")]
-
-mod icons;
+pub mod icons;
 mod ipc_client;
 mod open_ui;
 mod overlay;
-mod paths;
 mod supervisor;
 mod welcome;
 
@@ -17,7 +11,6 @@ use agent_config::{autostart, AgentConfig, AgentStatus};
 use anyhow::Context;
 use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
-use sysinfo::System;
 use tao::event::Event;
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
@@ -243,25 +236,25 @@ fn sync_autostart_check(item: &CheckMenuItem) {
     }
 }
 
-fn main() {
+pub fn run() {
     let log_file = logging::init(&agent_config::log_dir(), "tray");
     log::info!(
         "starting (pid {}, log {})",
         std::process::id(),
         log_file.map_or_else(|| "unavailable".into(), |p| p.display().to_string())
     );
-    // See the agent's `main`: a returned error would go to a stderr that
-    // doesn't exist in a windowless process.
-    if let Err(e) = run() {
+    // A returned error would go to a stderr that doesn't exist in a windowless
+    // Windows process, so log it before exiting.
+    if let Err(e) = run_inner() {
         log::error!("fatal: {e:#}");
         std::process::exit(1);
     }
 }
 
-fn run() -> anyhow::Result<()> {
+fn run_inner() -> anyhow::Result<()> {
     // Only one tray icon per data folder: launching a second copy exits
     // cleanly instead of creating a duplicate icon polling the same agent.
-    let lock_path = agent_config::data_dir().join("tray.lock");
+    let lock_path = agent_config::lock_file_path("tray");
     let Some(instance_lock) = agent_config::acquire_instance_lock(&lock_path)
         .with_context(|| format!("failed to open instance lock {}", lock_path.display()))?
     else {
@@ -276,8 +269,8 @@ fn run() -> anyhow::Result<()> {
     let port_file = agent_config::port_file_path();
     let agent_port = move || agent_config::read_port_file(&port_file);
 
-    let mut sys = System::new();
-    if supervisor::ensure_agent_running(&mut sys)? {
+    let mut supervisor = supervisor::Supervisor::new();
+    if supervisor.ensure_agent_running()? {
         log::info!("agent wasn't running, launched it");
     } else {
         log::info!("agent already running");
@@ -406,20 +399,15 @@ fn run() -> anyhow::Result<()> {
                 None
             }
             Event::UserEvent(TickEvent::OpenUi) => {
-                if let Err(e) = open_ui::open_ui(&mut sys, recording) {
+                if let Err(e) = open_ui::open_ui(recording) {
                     log::error!("failed to open UI: {e:#}");
                 }
                 None
             }
             Event::UserEvent(TickEvent::Poll) => {
                 let status = agent_port().and_then(AgentStatus::query);
-                // A `status` reply proves the agent is alive, so the process
-                // scan (enumerating every process on the system, the bulk of
-                // the tray's idle CPU when it ran every second) only runs when
-                // the agent doesn't answer: not started yet, still binding its
-                // port, crashed, or hung (found running, so not relaunched).
                 if status.is_none() {
-                    match supervisor::ensure_agent_running(&mut sys) {
+                    match supervisor.ensure_agent_running() {
                         Ok(true) => log::warn!("agent wasn't running, relaunched it"),
                         Ok(false) => {}
                         Err(e) => log::error!("failed to relaunch agent: {e:#}"),
@@ -489,7 +477,7 @@ fn run() -> anyhow::Result<()> {
                     log::warn!("failed to close the overlay on quit: {e:#}");
                 }
             }
-            match supervisor::shutdown_agent(&mut sys, agent_port()) {
+            match supervisor.shutdown_agent(agent_port()) {
                 Ok(()) => log::info!("agent shut down cleanly; exiting"),
                 Err(e) => log::error!("exiting, but agent shutdown failed: {e:#}"),
             }
@@ -503,7 +491,7 @@ fn run() -> anyhow::Result<()> {
         } else if menu_event.id() == save_buffer_item.id() {
             send_to_agent(agent_port(), "save_buffer");
         } else if menu_event.id() == open_ui_item.id() {
-            if let Err(e) = open_ui::open_ui(&mut sys, recording) {
+            if let Err(e) = open_ui::open_ui(recording) {
                 log::error!("failed to open UI: {e:#}");
             }
         } else if menu_event.id() == overlay_item.id() {

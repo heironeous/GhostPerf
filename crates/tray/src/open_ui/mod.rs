@@ -1,7 +1,6 @@
-//! "Open UI" menu action: starts the session viewer, or, if it's already
-//! running, brings its window to the front. It used to only avoid starting
-//! a second copy, so a click while the viewer was open behind other windows
-//! or minimized seemed to do nothing at all.
+//! "Open UI" menu action: starts `GhostPerf --ui`, or, if a UI window is
+//! already running (holding `ui.lock`), brings its window to the front using
+//! the PID recorded in `ui.pid`.
 //!
 //! While recording, a newly started viewer is passed `--live` and opens on
 //! the recording session's live view (Phase 7). One that's already running
@@ -21,37 +20,25 @@ use windows_impl::bring_to_front;
 
 use std::process::Command;
 
-use sysinfo::{ProcessStatus, System};
-
-use crate::paths::{is_process_named, sibling_exe};
-
-const UI_PROCESS_NAME: &str = "ghostperf-ui";
-
-pub fn open_ui(sys: &mut System, recording: bool) -> anyhow::Result<()> {
-    crate::supervisor::refresh_process_names(sys);
-    // See `supervisor::is_agent_running` for why zombies are excluded.
-    let running: Vec<u32> = sys
-        .processes()
-        .iter()
-        .filter(|(_, p)| {
-            p.status() != ProcessStatus::Zombie && is_process_named(p.name(), UI_PROCESS_NAME)
-        })
-        .map(|(pid, _)| pid.as_u32())
-        .collect();
-    if running.is_empty() {
-        let path = sibling_exe(UI_PROCESS_NAME)?;
-        let mut command = Command::new(path);
-        if recording {
-            command.arg("--live");
+pub fn open_ui(recording: bool) -> anyhow::Result<()> {
+    let lock_path = agent_config::lock_file_path("ui");
+    if agent_config::is_instance_lock_held(&lock_path).unwrap_or(false) {
+        let pid_path = agent_config::pid_file_path("ui");
+        let focused = agent_config::read_pid_file(&pid_path).is_some_and(bring_to_front);
+        if !focused {
+            // Still starting up (no window yet), so there's nothing to focus,
+            // and starting another copy would only make two.
+            log::info!("the UI is running but has no window to bring forward yet");
         }
-        command.spawn()?;
         return Ok(());
     }
-    // Normally one; several only if started by hand outside the tray.
-    if !running.iter().any(|&pid| bring_to_front(pid)) {
-        // Still starting up (no window yet), so there's nothing to focus,
-        // and starting another copy would only make two.
-        log::info!("the UI is running but has no window to bring forward yet");
+
+    let exe = std::env::current_exe()?;
+    let mut command = Command::new(exe);
+    command.arg("--ui");
+    if recording {
+        command.arg("--live");
     }
+    command.spawn()?;
     Ok(())
 }

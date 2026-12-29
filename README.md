@@ -28,7 +28,7 @@ Download and run **`GhostPerf-Setup-<version>.exe`**.
 - Uninstalling removes the app cleanly while **keeping your saved recordings** in `%APPDATA%\GhostPerf` so you don't lose your data by accident.
 
 ### Option 2: Portable Version (No Install)
-Download **`GhostPerf-portable-<version>.zip`**, unzip it anywhere (including a USB drive), and double-click **`ghostperf-tray.exe`**.
+Download **`GhostPerf-portable-<version>.zip`**, unzip it anywhere (including a USB drive), and double-click **`GhostPerf.exe`**.
 - Because the unzipped folder contains a `data` folder, GhostPerf automatically stores all settings, recordings, and logs right inside that `data` folder.
 - Leaves nothing behind in Windows settings or startup. You can move the whole folder to another drive or PC and keep all your recordings.
 - *(Want to switch a portable copy back to normal installed-style storage later? Just delete its `data` folder.)*
@@ -174,7 +174,7 @@ All changes apply **immediately** when you click Save — even if a recording is
 
 #### Where GhostPerf stores your files
 - **Installed version:** `%APPDATA%\GhostPerf\` (paste that into the File Explorer address bar and press Enter).
-- **Portable version:** The `data\` folder right next to `ghostperf-tray.exe`.
+- **Portable version:** The `data\` folder right next to `GhostPerf.exe`.
 
 Inside that folder you'll find:
 - `ghostperf.db` — Your saved recordings.
@@ -187,7 +187,7 @@ Inside that folder you'll find:
 ### Troubleshooting & Common Questions
 
 **I opened GhostPerf, where did the window go?**
-Launching `ghostperf-tray.exe` (or **GhostPerf** from the Start Menu) starts GhostPerf quietly in the **system tray** near the Windows clock (bottom-right). Look for the little ghost icon (you may need to click the `^` overflow arrow) and double-click it to open the main window.
+Launching `GhostPerf.exe` (or **GhostPerf** from the Start Menu) starts GhostPerf quietly in the **system tray** near the Windows clock (bottom-right). Look for the little ghost icon (you may need to click the `^` overflow arrow) and double-click it to open the main window.
 
 **The in-game overlay doesn't show up inside my game.**
 Switch the game's video setting from *Exclusive Fullscreen* to **Borderless** or **Windowed Fullscreen**. Also check that you didn't accidentally hide it with `Ctrl + Alt + O`.
@@ -210,17 +210,18 @@ Windows is the only shipping target. Parts of the project were also developed in
 
 ### Project Layout
 
-Four native Rust binaries sharing one SQLite database and talking over local loopback TCP control channels:
+One unified native Rust executable (`GhostPerf.exe`) that spawns isolated child processes for each role via hidden CLI flags, sharing one SQLite database and talking over local loopback TCP control channels:
 
-| Crate | Binary | Purpose |
+| Crate | Kind | Purpose |
 |---|---|---|
-| `crates/agent` | `ghostperf-agent` | Background collector: samples metrics/temps/FPS, detects stalls & spikes, manages Flight Recorder buffer, writes to SQLite, serves the control channel. |
-| `crates/tray` | `ghostperf-tray` | System tray supervisor & controller: launches/restarts the agent, handles tray menu & global hotkeys, toggles UI/overlay and Windows autostart. |
-| `crates/ui` | `ghostperf-ui` | Native `egui`/`eframe` session viewer, live monitor, side-by-side comparison tool, and live Settings editor. |
-| `crates/overlay` | `ghostperf-overlay` | Click-through, always-on-top `egui`/`eframe` (DirectComposition DX12 on Windows) in-game readout with sparklines and `overlay.port` control server. |
+| `crates/ghostperf` | **`GhostPerf.exe` (bin)** | Single entry point: dispatches to Tray (default / `--tray`), Agent (`--agent`), Session Viewer (`--ui`), or Overlay (`--overlay`), and embeds Windows icons & version info. |
+| `crates/agent` | *(lib)* | Background collector: samples metrics/temps/FPS, detects stalls & spikes, manages Flight Recorder buffer, writes to SQLite, serves `agent.port`. |
+| `crates/tray` | *(lib)* | System tray supervisor & controller: launches/restarts the agent (`GhostPerf --agent`), handles tray menu & global hotkeys, toggles UI/overlay and Windows autostart. |
+| `crates/ui` | *(lib)* | Native `egui`/`eframe` session viewer, live monitor, side-by-side comparison tool, and live Settings editor. |
+| `crates/overlay` | *(lib)* | Click-through, always-on-top `egui`/`eframe` (DirectComposition DX12 on Windows) in-game readout with sparklines and `overlay.port` control server. |
 | `crates/storage` | *(lib)* | Shared SQLite schema, migrations, summary cache, and queries. |
-| `crates/agent_config` | *(lib)* | Shared `AgentConfig` (`agent.toml`), `OverlayConfig` (`overlay.toml`), `agent.port` / `overlay.port` helpers, single-instance locking, and Windows autostart. |
-| `crates/logging` | *(lib)* | File logging (`logs/<binary>.log` with 5 MiB runtime rotation) and panic logging for windowless binaries. |
+| `crates/agent_config` | *(lib)* | Shared `AgentConfig` (`agent.toml`), `OverlayConfig` (`overlay.toml`), `agent.port` / `overlay.port` helpers, OS instance locks & PID files, and Windows autostart. |
+| `crates/logging` | *(lib)* | File logging (`logs/<role>.log` with 5 MiB runtime rotation) and panic logging for windowless processes. |
 
 ### Building & Testing
 
@@ -246,8 +247,8 @@ On Linux, building `crates/tray`, `crates/ui`, and `crates/overlay` requires GTK
 ./build.ps1 -Package
 ```
 Produces in `dist\`:
-- `GhostPerf-portable-<version>.zip` — the four release `.exe`s plus a `data\` folder containing `README.txt`.
-- `GhostPerf-Setup-<version>.exe` — per-user NSIS installer (`installer/ghostperf.nsi`), built when [NSIS](https://nsis.sourceforge.io/) (`makensis`) is on `PATH` or in its default install folder (`winget install NSIS.NSIS`); skipped with a warning otherwise.
+- `GhostPerf-portable-<version>.zip` — the single release `GhostPerf.exe` plus a `data\` folder containing `README.txt`.
+- `GhostPerf-Setup-<version>.exe` — per-user NSIS installer (`installer/ghostperf.nsi`), built when [NSIS](https://nsis.sourceforge.io/) (`makensis`) is on `PATH` or in its default install folder (`winget install NSIS.NSIS`); skipped with a warning otherwise. Upgrading over a pre-1.0 four-exe install cleanly removes the old executables.
 
 Optional Authenticode signing (`signtool.exe`, SHA-256 + RFC 3161 timestamp) can be enabled via `-CertPath` / `-CertPassword` / `-CertThumbprint` / `-TimestampUrl` (or `SIGNTOOL_CERT_PFX`, `SIGNTOOL_CERT_PASSWORD`, `SIGNTOOL_CERT_SHA1`, `SIGNTOOL_TIMESTAMP_URL` environment variables).
 
@@ -266,8 +267,12 @@ Semantic version bumps are computed from commit messages since the last tag (`.g
 
 ### CLI & Control Channel Reference
 
-- **UI startup flags:** `ghostperf-ui --session <id>` opens a specific session; `ghostperf-ui --live` opens the currently recording session (or the Sessions list if idle).
-- **Single-instance locks:** `agent.lock` and `tray.lock` in the data folder prevent duplicate agent/tray processes.
+- **Role flags on `GhostPerf.exe`:**
+  - `GhostPerf.exe` (or `--tray`) — starts the system tray (and automatically launches the background agent).
+  - `GhostPerf.exe --agent` — runs the background collector directly.
+  - `GhostPerf.exe --ui` — opens the Session Viewer; accepts `--session <id>` or `--live` (which also work directly as `GhostPerf.exe --session <id>` / `GhostPerf.exe --live`).
+  - `GhostPerf.exe --overlay` — launches the in-game overlay.
+- **Single-instance locks:** `agent.lock`, `tray.lock`, `ui.lock` (paired with `ui.pid` for focusing an already-open window), and `overlay.lock` in the data folder prevent duplicate role instances.
 - **Agent control port (`agent.port`):** OS-assigned loopback TCP port accepting one newline-terminated command per connection: `start [label]`, `stop`, `status`, `reload`, `live [after_ts]`, `tail [since_ts]`, `save_buffer [label]`, `mark [note]`, `shutdown`.
 - **Overlay control port (`overlay.port`):** OS-assigned loopback TCP port accepting `status`, `edit on`, `edit off`, `reload`, `shutdown`.
 

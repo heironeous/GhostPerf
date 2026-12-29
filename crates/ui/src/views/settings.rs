@@ -575,15 +575,7 @@ impl SettingsView {
 
 fn launch_sibling_overlay() -> anyhow::Result<()> {
     let exe = std::env::current_exe()?;
-    let dir = exe
-        .parent()
-        .ok_or_else(|| anyhow::anyhow!("couldn't determine executable directory"))?;
-    let name = format!("ghostperf-overlay{}", std::env::consts::EXE_SUFFIX);
-    let path = dir.join(&name);
-    if !path.is_file() {
-        anyhow::bail!("couldn't find {name} next to {}", exe.display());
-    }
-    std::process::Command::new(path).spawn()?;
+    std::process::Command::new(exe).arg("--overlay").spawn()?;
     Ok(())
 }
 

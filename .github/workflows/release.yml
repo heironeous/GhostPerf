@@ -170,7 +170,7 @@ jobs:
           ## Downloads
 
           - **$setupName**: installer. Installs per-user under ``%LocalAppData%\Programs\GhostPerf`` (no admin prompt), adds Start Menu shortcuts and starts GhostPerf with Windows. The uninstaller keeps your recordings in ``%APPDATA%\GhostPerf``.
-          - **$zipName**: portable. Unzip anywhere and run ``ghostperf-tray.exe``. Config, recordings and logs stay in the ``data`` folder next to it; nothing is written to the registry.
+          - **$zipName**: portable. Unzip anywhere and run ``GhostPerf.exe``. Config, recordings and logs stay in the ``data`` folder next to it; nothing is written to the registry.
 
           "@
           $notesFile = Join-Path $env:RUNNER_TEMP "release-notes.md"
