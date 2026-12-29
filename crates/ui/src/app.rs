@@ -140,12 +140,61 @@ impl GhostPerfApp {
                             session_id: None,
                             started_at: None,
                             flight_recorder,
+                            flight_capture_session_id: None,
                         }),
                         Err(e) => self.record_error = Some(e),
                     }
                 }
             }
             Some(st) => {
+                if let Some(id) = st.flight_capture_session_id {
+                    let viewing = matches!(&self.view, View::Detail(d) if d.session_id() == id);
+                    let marker = egui::RichText::new(format!("● Saving Flight Recorder #{id}"))
+                        .color(theme::WARN);
+                    if ui
+                        .add_enabled(!viewing, egui::Button::new(marker))
+                        .on_hover_text(
+                            "Open the Flight Recorder session capturing post-trigger context",
+                        )
+                        .clicked()
+                    {
+                        action = Some(Action::OpenDetail(id));
+                    }
+                }
+                if st.flight_recorder {
+                    let label = if st.flight_capture_session_id.is_some() {
+                        "Extend Flight Recorder"
+                    } else {
+                        "Save Flight Recorder"
+                    };
+                    if ui
+                        .button(label)
+                        .on_hover_text(
+                            "Save the Flight Recorder ring buffer and keep capturing post-trigger \
+                             context; pressing again within the Flight Recorder window merges into \
+                             the same session",
+                        )
+                        .clicked()
+                    {
+                        match self
+                            .send_to_agent("save_buffer")
+                            .map(|r| started_session_id(&r))
+                        {
+                            Ok(Some(id)) => {
+                                self.link.assume(AgentStatus {
+                                    recording: false,
+                                    session_id: None,
+                                    started_at: None,
+                                    flight_recorder: st.flight_recorder,
+                                    flight_capture_session_id: Some(id),
+                                });
+                                action = Some(Action::OpenDetail(id));
+                            }
+                            Ok(None) => {}
+                            Err(e) => self.record_error = Some(e),
+                        }
+                    }
+                }
                 if ui.button("Start recording").clicked() {
                     match self.send_to_agent("start").map(|r| started_session_id(&r)) {
                         Ok(Some(id)) => {
@@ -154,6 +203,7 @@ impl GhostPerfApp {
                                 session_id: Some(id),
                                 started_at: None,
                                 flight_recorder: st.flight_recorder,
+                                flight_capture_session_id: None,
                             });
                             action = Some(Action::OpenDetail(id));
                         }

@@ -139,6 +139,10 @@ pub struct AgentConfig {
     pub flight_recorder_enabled: bool,
     /// How many minutes of recent samples the Flight Recorder retains in RAM.
     pub flight_recorder_minutes: u32,
+    /// How many seconds to keep recording after a Flight Recorder save is
+    /// triggered, capturing immediate aftermath context. Set to `0` to finish
+    /// immediately on save.
+    pub flight_recorder_post_seconds: u32,
     /// When Flight Recorder is active and a stall reaches at least this many
     /// milliseconds, automatically persist the ring buffer as a session.
     /// `None` disables automatic saves.
@@ -180,6 +184,7 @@ impl Default for AgentConfig {
             eventlog_correlation: true,
             flight_recorder_enabled: false,
             flight_recorder_minutes: 5,
+            flight_recorder_post_seconds: 10,
             flight_recorder_auto_save_stall_ms: Some(500),
             save_buffer_hotkey: "Ctrl+Alt+S".to_string(),
             bookmark_hotkey: "Ctrl+Alt+B".to_string(),
@@ -300,6 +305,7 @@ retention_days = 30
         let old = "sample_interval_ms = 500\n";
         let cfg: AgentConfig = toml::from_str(old).unwrap();
         assert_eq!(cfg.retention_max_db_mb, None);
+        assert_eq!(cfg.flight_recorder_post_seconds, 10);
     }
 
     fn scratch_dir(name: &str) -> PathBuf {

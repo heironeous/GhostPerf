@@ -245,7 +245,8 @@ impl SettingsView {
                     ui.label("Flight Recorder (in-memory ring buffer)")
                         .on_hover_text(
                             "Continuously keep the last N minutes in RAM with zero disk writes \
-                             until saved via hotkey, tray menu, or a severe stall",
+                             until saved via hotkey, tray menu, or a severe stall. Pressing save \
+                             again within this time window merges into the same session.",
                         );
                     ui.horizontal(|ui| {
                         ui.checkbox(&mut self.config.flight_recorder_enabled, "enabled");
@@ -256,6 +257,19 @@ impl SettingsView {
                                 .suffix(" min"),
                         );
                     });
+                    ui.end_row();
+
+                    ui.label("Post-trigger capture")
+                        .on_hover_text(
+                            "Keep recording for this many seconds after saving the Flight \
+                             Recorder buffer to capture aftermath context (0 = finish right away)",
+                        );
+                    ui.add_enabled(
+                        self.config.flight_recorder_enabled,
+                        egui::DragValue::new(&mut self.config.flight_recorder_post_seconds)
+                            .range(0..=300)
+                            .suffix(" s"),
+                    );
                     ui.end_row();
 
                     ui.label("Auto-save Flight Recorder on stall");

@@ -53,7 +53,7 @@ Right-click the GhostPerf ghost icon in your system tray for quick controls:
 |---|---|
 | **Start recording** / **Stop recording** | Starts or stops saving a performance recording. |
 | **Add Bookmark** | Drops a manual marker at the exact second you felt a stutter or freeze (enabled while recording or in Flight Recorder mode). |
-| **Save Flight Recorder Buffer** | Saves the last few minutes from memory as a permanent recording (enabled when Flight Recorder is on and you aren't already manually recording). |
+| **Save Flight Recorder Buffer** | Saves the last few minutes from memory and keeps recording for ~10 s of aftermath context; pressing it again within the Flight Recorder window merges into the same session (enabled when Flight Recorder is on and you aren't already manually recording). |
 | **Open UI** | Opens the Session Viewer window (or brings it to the front). Same as double-clicking the tray icon. |
 | **Show Overlay** | Turns the live in-game readout on or off. |
 | **Move Overlay** | Lets you drag the overlay anywhere on screen; click again to lock it back in place. |
@@ -76,7 +76,8 @@ Right-click the GhostPerf ghost icon in your system tray for quick controls:
 2. **Flight Recorder Mode (Instant Replay for Stutters)** — Great for problems that happen randomly when you weren't expecting them.
    - Turn on **Flight Recorder** in the **Settings** tab (keeps the last **5 minutes** by default, adjustable up to 60 minutes).
    - GhostPerf keeps recent data in memory (RAM) with **zero disk writes** while you use your PC normally.
-   - When something stutters, press **`Ctrl + Alt + S`** (or click **Save Flight Recorder Buffer** in the tray) to save those last few minutes as a regular recording.
+   - When something stutters, press **`Ctrl + Alt + S`** (or click **Save Flight Recorder Buffer** in the tray, or **Save Flight Recorder** in the Session Viewer top bar) to save those last few minutes as a regular recording and **keep recording for 10 seconds** afterwards (configurable in Settings) so you also capture what happens right after the issue.
+   - Pressing save again in succession — either while the post-trigger capture is still running or anytime within the configured Flight Recorder time limit — **merges** into the same continuous session (dropping a bookmark for each press and extending the post-trigger window) instead of creating duplicate overlapping recordings.
    - You can also let GhostPerf **auto-save** the buffer whenever a severe freeze happens (default: freezes of 500 ms or longer).
 
 ---

@@ -948,11 +948,23 @@ impl DetailView {
     /// `LIVE_DB_POLL`, sooner when a `tail` comes in. See `live.rs` for why
     /// the `tail` is fetched before the database is read.
     fn update_live(&mut self, ctx: &egui::Context, db: &Db, link: &AgentLink) {
+        let id = self.session.id;
+        // If a completed Flight Recorder session was reopened by a follow-up
+        // merge while already open here, smoothly re-enter live mode so the
+        // newly merged gap and post-trigger aftermath stream in.
+        if self.live.is_none() && link.is_flight_capturing(id) {
+            self.session.ended_at = None;
+            self.live = Some(LiveFeed {
+                last_event_id: self.events.iter().map(|e| e.id).max().unwrap_or(0),
+                buffered_events: Vec::new(),
+                pending_events: Vec::new(),
+                last_poll: Instant::now() - LIVE_DB_POLL,
+            });
+        }
         let Some(feed) = &self.live else {
             link.watch(None);
             return;
         };
-        let id = self.session.id;
         let last_ts = self.metrics.last().map(|m| m.ts);
         link.watch(Some((id, last_ts.unwrap_or(i64::MIN))));
         let tail = link.take_tail(id).map(|(_, tail)| tail);
@@ -1145,6 +1157,18 @@ impl DetailView {
                                     RichText::new("● Recording").small().color(theme::RECORDING),
                                 )
                                 .extend(),
+                            );
+                        } else if link.is_flight_capturing(self.session.id) {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new("● Saving Flight Recorder…")
+                                        .small()
+                                        .color(theme::WARN),
+                                )
+                                .extend(),
+                            )
+                            .on_hover_text(
+                                "Capturing post-trigger context for this Flight Recorder session",
                             );
                         } else {
                             // A session left open by an agent that crashed

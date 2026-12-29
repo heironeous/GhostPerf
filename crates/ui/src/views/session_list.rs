@@ -125,16 +125,16 @@ impl SessionsView {
             self.refresh(db);
         }
 
-        // The recording session, if the agent says one is and it's listed:
-        // fetch what it hasn't flushed yet, newer than what's on disk.
-        let recording = link
-            .status()
-            .filter(|s| s.recording)
-            .and_then(|s| s.session_id)
+        // The active session (manual recording or Flight Recorder post-trigger
+        // capture), if the agent says one is live and it's listed: fetch what
+        // it hasn't flushed yet, newer than what's on disk.
+        let status = link.status();
+        let active = status
+            .and_then(|s| s.active_session_id())
             .and_then(|id| self.rows.iter().find(|r| r.session.id == id))
             .map(|r| (r.session.id, r.summary.last_sample_ts.unwrap_or(i64::MIN)));
-        link.watch(recording);
-        match recording {
+        link.watch(active);
+        match active {
             Some((id, _)) => {
                 if let Some((requested, tail)) = link.take_tail(id) {
                     if requested >= self.refreshed_at {
@@ -144,7 +144,9 @@ impl SessionsView {
             }
             None => self.pending = None,
         }
-        let recording_id = recording.map(|(id, _)| id);
+        let active_id = active.map(|(id, _)| id);
+        let active_is_flight_capture =
+            status.is_some_and(|s| !s.recording && s.flight_capture_session_id == active_id);
 
         if let Some(err) = &self.load_error {
             ui.colored_label(egui::Color32::RED, err);
@@ -164,11 +166,11 @@ impl SessionsView {
             .iter()
             .enumerate()
             .filter(|(_, row)| {
-                let is_rec = recording_id == Some(row.session.id);
+                let is_active = active_id == Some(row.session.id);
                 let merged: Option<SessionSummary> = self
                     .pending
                     .as_ref()
-                    .filter(|_| is_rec)
+                    .filter(|_| is_active)
                     .map(|p| live::with_pending(&row.summary, &p.samples, &p.events));
                 let summary = merged.as_ref().unwrap_or(&row.summary);
                 let total: i64 = summary.event_counts.iter().map(|(_, c)| c).sum();
@@ -243,11 +245,11 @@ impl SessionsView {
                 for idx in filtered_indices {
                     let row = &self.rows[idx];
                     let id = row.session.id;
-                    let is_recording = recording_id == Some(id);
+                    let is_active = active_id == Some(id);
                     let merged: Option<SessionSummary> = self
                         .pending
                         .as_ref()
-                        .filter(|_| is_recording)
+                        .filter(|_| is_active)
                         .map(|p| live::with_pending(&row.summary, &p.samples, &p.events));
                     let summary = merged.as_ref().unwrap_or(&row.summary);
                     let editing =
@@ -285,7 +287,15 @@ impl SessionsView {
                                 .on_hover_text(format_datetime(row.session.started_at));
                         });
                         tr.col(|ui| {
-                            if is_recording {
+                            if is_active {
+                                let (color, tip) = if active_is_flight_capture {
+                                    (
+                                        theme::WARN,
+                                        "Capturing Flight Recorder post-trigger context…",
+                                    )
+                                } else {
+                                    (theme::RECORDING, "Recording now")
+                                };
                                 // A dot rather than the word, to keep the
                                 // column narrow.
                                 ui.label(
@@ -296,9 +306,9 @@ impl SessionsView {
                                             Some(live::now_millis()),
                                         )
                                     ))
-                                    .color(theme::RECORDING),
+                                    .color(color),
                                 )
-                                .on_hover_text("Recording now");
+                                .on_hover_text(tip);
                             } else {
                                 ui.label(format_duration(
                                     row.session.started_at,

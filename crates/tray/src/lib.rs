@@ -163,10 +163,16 @@ fn now_millis() -> i64 {
 }
 
 /// Formats a compact tray tooltip reflecting live agent status, e.g.
-/// `"GhostPerf — Recording #12 (14m)"` or `"GhostPerf — Idle"`.
+/// `"GhostPerf — Recording #12 (14m)"`, `"GhostPerf — Saving Flight Recorder #12…"`,
+/// or `"GhostPerf — Idle"`.
 fn format_tooltip(status: Option<AgentStatus>, now_ms: i64) -> String {
     match status {
         None => "GhostPerf — Starting…".to_string(),
+        Some(AgentStatus {
+            recording: false,
+            flight_capture_session_id: Some(id),
+            ..
+        }) => format!("GhostPerf — Saving Flight Recorder #{id}…"),
         Some(AgentStatus {
             recording: false,
             flight_recorder: true,
@@ -375,6 +381,7 @@ fn run_inner() -> anyhow::Result<()> {
 
     let mut recording = false;
     let mut flight_recorder = agent_cfg.flight_recorder_enabled;
+    let mut flight_capturing = false;
     let mut last_tooltip = String::from("GhostPerf — Idle");
     // Set once Quit starts stopping the agent. Poll ticks queued while Quit
     // blocks on the agent's exit are still delivered afterwards, and without
@@ -431,16 +438,22 @@ fn run_inner() -> anyhow::Result<()> {
                 }
 
                 if let Some(st) = status {
-                    if st.recording != recording || st.flight_recorder != flight_recorder {
-                        let recording_changed = st.recording != recording;
+                    let st_capturing = st.flight_capture_session_id.is_some();
+                    if st.recording != recording
+                        || st.flight_recorder != flight_recorder
+                        || st_capturing != flight_capturing
+                    {
+                        let prev_icon_active = recording || flight_capturing;
                         recording = st.recording;
                         flight_recorder = st.flight_recorder;
+                        flight_capturing = st_capturing;
                         start_item.set_enabled(!recording);
                         stop_item.set_enabled(recording);
                         bookmark_item.set_enabled(recording || flight_recorder);
                         save_buffer_item.set_enabled(flight_recorder && !recording);
-                        if recording_changed {
-                            let icon = if recording {
+                        let icon_active = recording || flight_capturing;
+                        if icon_active != prev_icon_active {
+                            let icon = if icon_active {
                                 icons::recording_icon()
                             } else {
                                 icons::idle_icon()
@@ -571,6 +584,7 @@ mod tests {
                     session_id: None,
                     started_at: None,
                     flight_recorder: false,
+                    flight_capture_session_id: None,
                 }),
                 100_000,
             ),
@@ -583,6 +597,7 @@ mod tests {
                     session_id: None,
                     started_at: None,
                     flight_recorder: true,
+                    flight_capture_session_id: None,
                 }),
                 100_000,
             ),
@@ -591,10 +606,24 @@ mod tests {
         assert_eq!(
             format_tooltip(
                 Some(AgentStatus {
+                    recording: false,
+                    session_id: None,
+                    started_at: None,
+                    flight_recorder: true,
+                    flight_capture_session_id: Some(42),
+                }),
+                100_000,
+            ),
+            "GhostPerf — Saving Flight Recorder #42…"
+        );
+        assert_eq!(
+            format_tooltip(
+                Some(AgentStatus {
                     recording: true,
                     session_id: Some(12),
                     started_at: Some(1_000),
                     flight_recorder: false,
+                    flight_capture_session_id: None,
                 }),
                 46_000,
             ),
@@ -607,6 +636,7 @@ mod tests {
                     session_id: Some(12),
                     started_at: Some(0),
                     flight_recorder: false,
+                    flight_capture_session_id: None,
                 }),
                 14 * 60 * 1000,
             ),
@@ -619,6 +649,7 @@ mod tests {
                     session_id: Some(7),
                     started_at: Some(0),
                     flight_recorder: false,
+                    flight_capture_session_id: None,
                 }),
                 (65 * 60) * 1000,
             ),

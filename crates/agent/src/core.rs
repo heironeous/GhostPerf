@@ -139,10 +139,13 @@ pub enum CoreMsg {
         detail: Option<String>,
     },
     /// Retroactively persist the Flight Recorder in-memory ring buffer as a
-    /// completed session (zero disk writes until triggered).
+    /// session (zero disk writes until triggered), merging into the previous
+    /// Flight Recorder session when triggered again within the configured
+    /// Flight Recorder window and keeping capture open for the post-trigger
+    /// duration.
     SaveBuffer {
         label: Option<String>,
-        reply: Sender<anyhow::Result<(i64, usize)>>,
+        reply: Sender<anyhow::Result<SaveBufferOutcome>>,
     },
     /// Stamp a manual `bookmark` event at `now_millis()` into the active
     /// recording (or into the Flight Recorder buffer when not recording).
@@ -153,6 +156,17 @@ pub enum CoreMsg {
     Shutdown,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SaveBufferOutcome {
+    pub session_id: i64,
+    /// Number of samples persisted by this trigger (full buffer for a new
+    /// session, or delta samples appended when merging into an existing one).
+    pub samples: usize,
+    /// `true` when this trigger merged into or extended an existing Flight
+    /// Recorder session rather than creating a brand-new one.
+    pub merged: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct StatusSnapshot {
     pub recording: bool,
@@ -160,6 +174,43 @@ pub struct StatusSnapshot {
     pub started_at: Option<i64>,
     pub samples_buffered: usize,
     pub flight_recorder: bool,
+    pub flight_capture_session_id: Option<i64>,
+}
+
+/// Active post-trigger capture window for a saved Flight Recorder session.
+/// The retroactive snapshot is already persisted on disk so a crash during
+/// the post-trigger window never loses the incident; subsequent samples and
+/// events stream into this session until `deadline` expires.
+struct ActiveFlightCapture {
+    id: i64,
+    started_at: i64,
+    last_sample_ts: i64,
+    last_event_ts: i64,
+    last_event_seq: u64,
+    /// End timestamp already covered by Event Log correlation when this
+    /// session was reopened for a merge (`None` on initial save).
+    last_correlated_at: Option<i64>,
+    last_trigger_at: Instant,
+    deadline: Instant,
+    samples_buf: Vec<MetricSample>,
+    events_buf: Vec<NewEvent>,
+}
+
+/// Metadata retained after a Flight Recorder session closes so a follow-up
+/// trigger within `flight_recorder_minutes` can reopen and merge into it with
+/// no gaps or duplicate samples/events.
+struct LastFlightSession {
+    id: i64,
+    started_at: i64,
+    ended_at: i64,
+    last_sample_ts: i64,
+    last_event_seq: u64,
+    last_correlated_at: i64,
+}
+
+fn post_trigger_duration(config: &AgentConfig, override_dur: Option<Duration>) -> Duration {
+    override_dur
+        .unwrap_or_else(|| Duration::from_secs(u64::from(config.flight_recorder_post_seconds)))
 }
 
 /// Runs on a dedicated thread and is the sole owner of the SQLite `Store`.
@@ -168,9 +219,20 @@ pub struct StatusSnapshot {
 pub fn run(
     store: Store,
     rx: Receiver<CoreMsg>,
+    config: AgentConfig,
+    recording_flag: Arc<AtomicBool>,
+    live: Arc<LiveSettings>,
+) {
+    run_with_post_override(store, rx, config, recording_flag, live, None)
+}
+
+fn run_with_post_override(
+    store: Store,
+    rx: Receiver<CoreMsg>,
     mut config: AgentConfig,
     recording_flag: Arc<AtomicBool>,
     live: Arc<LiveSettings>,
+    post_override: Option<Duration>,
 ) {
     let mut buffer: Vec<MetricSample> = Vec::with_capacity(config.flush_batch_size);
     let mut events_buffer: Vec<NewEvent> = Vec::new();
@@ -190,14 +252,24 @@ pub fn run(
     let mut ring_spike_watch = SpikeWatch::default();
     let mut ring_thermal_watch = ThermalWatch::default();
     let mut last_auto_save: Option<Instant> = None;
+    let mut active_capture: Option<ActiveFlightCapture> = None;
+    let mut last_flight_session: Option<LastFlightSession> = None;
 
     loop {
-        let wait = flush_interval.saturating_sub(last_flush.elapsed());
+        let flush_wait = flush_interval.saturating_sub(last_flush.elapsed());
+        let wait = match &active_capture {
+            Some(cap) => flush_wait.min(cap.deadline.saturating_duration_since(Instant::now())),
+            None => flush_wait,
+        };
         match rx.recv_timeout(wait) {
             Ok(CoreMsg::Start { label, reply }) => {
                 let result = if current_session.is_some() {
                     Err(anyhow::anyhow!("a session is already recording"))
                 } else {
+                    if let Some(cap) = active_capture.take() {
+                        finalize_flight_capture(&store, &config, cap);
+                    }
+                    last_flight_session = None;
                     let started_at = now_millis();
                     store
                         .start_session(started_at, label.as_deref(), Some(host_info()))
@@ -249,22 +321,30 @@ pub fn run(
                 }
             }
             Ok(CoreMsg::Status { reply }) => {
+                let samples_buffered = if current_session.is_some() {
+                    buffer.len()
+                } else {
+                    active_capture.as_ref().map_or(0, |c| c.samples_buf.len())
+                };
                 let snapshot = StatusSnapshot {
                     recording: current_session.is_some(),
                     session_id: current_session.map(|(id, _)| id),
                     started_at: current_session.map(|(_, started_at)| started_at),
-                    samples_buffered: buffer.len(),
+                    samples_buffered,
                     flight_recorder: config.flight_recorder_enabled,
+                    flight_capture_session_id: active_capture.as_ref().map(|c| c.id),
                 };
                 let _ = reply.send(snapshot);
             }
             Ok(CoreMsg::Tail { since_ts, reply }) => {
-                let _ = reply.send(pending_data(
-                    current_session.map(|(id, _)| id),
-                    &buffer,
-                    &events_buffer,
-                    since_ts,
-                ));
+                let data = if let Some((id, _)) = current_session {
+                    pending_data(Some(id), &buffer, &events_buffer, since_ts)
+                } else if let Some(cap) = &active_capture {
+                    pending_data(Some(cap.id), &cap.samples_buf, &cap.events_buf, since_ts)
+                } else {
+                    PendingData::default()
+                };
+                let _ = reply.send(data);
             }
             Ok(CoreMsg::Reload {
                 config: new_config,
@@ -281,9 +361,17 @@ pub fn run(
                     log::info!("reload applied: {}", changes.join(", "));
                 }
                 if !config.flight_recorder_enabled {
+                    if let Some(cap) = active_capture.take() {
+                        finalize_flight_capture(&store, &config, cap);
+                    }
+                    last_flight_session = None;
                     ring.clear();
                 } else {
                     ring.prune_to_latest(config.flight_recorder_minutes);
+                    if let Some(cap) = &mut active_capture {
+                        cap.deadline =
+                            cap.last_trigger_at + post_trigger_duration(&config, post_override);
+                    }
                 }
                 // Reply before pruning: a size-cap prune ends in a VACUUM,
                 // which on a large database can outlast the client's 2 s
@@ -306,9 +394,25 @@ pub fn run(
                     let mut ring_events = Vec::new();
                     ring_spike_watch.check(&sample, &config, &mut ring_events);
                     ring_thermal_watch.check(&sample, &config, &mut ring_events);
+                    if let Some(cap) = &mut active_capture {
+                        cap.last_sample_ts = cap.last_sample_ts.max(sample.ts);
+                        cap.samples_buf.push(sample.clone());
+                    }
                     ring.push_sample(sample, config.flight_recorder_minutes);
                     for ev in ring_events {
-                        ring.push_event(ev, config.flight_recorder_minutes);
+                        let seq = ring.push_event(ev.clone(), config.flight_recorder_minutes);
+                        if let Some(cap) = &mut active_capture {
+                            cap.last_event_ts = cap.last_event_ts.max(ev.ts);
+                            cap.last_event_seq = seq;
+                            cap.events_buf.push(ev);
+                        }
+                    }
+                    if let Some(cap) = &mut active_capture {
+                        if !last_flush_failed && cap.samples_buf.len() >= config.flush_batch_size {
+                            last_flush_failed =
+                                !flush(&store, cap.id, &mut cap.samples_buf, &mut cap.events_buf);
+                            last_flush = Instant::now();
+                        }
                     }
                 }
             }
@@ -331,24 +435,42 @@ pub fn run(
                             .flight_recorder_auto_save_stall_ms
                             .is_some_and(|thresh| value >= thresh as f64)
                         && last_auto_save.is_none_or(|t| t.elapsed() >= AUTO_SAVE_COOLDOWN);
-                    ring.push_event(
-                        NewEvent {
-                            ts,
-                            kind: kind.clone(),
-                            value,
-                            detail,
-                        },
-                        config.flight_recorder_minutes,
-                    );
+                    let ev = NewEvent {
+                        ts,
+                        kind,
+                        value,
+                        detail,
+                    };
+                    let seq = ring.push_event(ev.clone(), config.flight_recorder_minutes);
+                    if let Some(cap) = &mut active_capture {
+                        cap.last_event_ts = cap.last_event_ts.max(ev.ts);
+                        cap.last_event_seq = seq;
+                        cap.events_buf.push(ev);
+                    }
                     if auto_save_trigger && !ring.is_empty() {
                         let label = format!("Flight recorder (auto: stall {value:.0} ms)");
-                        match save_ring_buffer(&store, &config, &ring, Some(&label), false) {
-                            Ok((id, count)) => {
+                        let post_dur = post_trigger_duration(&config, post_override);
+                        match trigger_flight_save(
+                            &store,
+                            &config,
+                            &ring,
+                            &mut active_capture,
+                            &mut last_flight_session,
+                            Some(&label),
+                            false,
+                            post_dur,
+                        ) {
+                            Ok((outcome, finalized_now)) => {
                                 last_auto_save = Some(Instant::now());
                                 log::info!(
-                                    "flight recorder auto-saved session {id} ({count} samples) after {value:.0} ms stall"
+                                    "flight recorder auto-{} session {} ({} samples) after {value:.0} ms stall",
+                                    if outcome.merged { "merged" } else { "saved" },
+                                    outcome.session_id,
+                                    outcome.samples
                                 );
-                                prune_by_retention(&store, &config);
+                                if finalized_now {
+                                    prune_by_retention(&store, &config);
+                                }
                             }
                             Err(e) => log::warn!("flight recorder auto-save failed: {e:#}"),
                         }
@@ -356,19 +478,38 @@ pub fn run(
                 }
             }
             Ok(CoreMsg::SaveBuffer { label, reply }) => {
+                let mut should_prune = false;
                 let res = if current_session.is_some() {
                     Err(anyhow::anyhow!(
                         "a session is already recording; stop it instead of saving the flight recorder buffer"
                     ))
                 } else {
-                    save_ring_buffer(&store, &config, &ring, label.as_deref(), true)
+                    let post_dur = post_trigger_duration(&config, post_override);
+                    trigger_flight_save(
+                        &store,
+                        &config,
+                        &ring,
+                        &mut active_capture,
+                        &mut last_flight_session,
+                        label.as_deref(),
+                        true,
+                        post_dur,
+                    )
+                    .map(|(outcome, finalized_now)| {
+                        should_prune = finalized_now;
+                        outcome
+                    })
                 };
-                let saved = res.is_ok();
-                if let Ok((id, count)) = &res {
-                    log::info!("flight recorder saved session {id} ({count} samples)");
+                if let Ok(outcome) = &res {
+                    log::info!(
+                        "flight recorder {} session {} ({} samples)",
+                        if outcome.merged { "merged" } else { "saved" },
+                        outcome.session_id,
+                        outcome.samples
+                    );
                 }
                 let _ = reply.send(res);
-                if saved {
+                if should_prune {
                     prune_by_retention(&store, &config);
                 }
             }
@@ -383,16 +524,21 @@ pub fn run(
                     });
                     log::info!("bookmark stamped at ts={ts}");
                     Ok(ts)
-                } else if config.flight_recorder_enabled && !ring.is_empty() {
-                    ring.push_event(
-                        NewEvent {
-                            ts,
-                            kind: "bookmark".to_string(),
-                            value: 0.0,
-                            detail: note,
-                        },
-                        config.flight_recorder_minutes,
-                    );
+                } else if config.flight_recorder_enabled
+                    && (!ring.is_empty() || active_capture.is_some())
+                {
+                    let ev = NewEvent {
+                        ts,
+                        kind: "bookmark".to_string(),
+                        value: 0.0,
+                        detail: note,
+                    };
+                    let seq = ring.push_event(ev.clone(), config.flight_recorder_minutes);
+                    if let Some(cap) = &mut active_capture {
+                        cap.last_event_ts = cap.last_event_ts.max(ts);
+                        cap.last_event_seq = seq;
+                        cap.events_buf.push(ev);
+                    }
                     log::info!("bookmark stamped into flight recorder at ts={ts}");
                     Ok(ts)
                 } else {
@@ -422,15 +568,35 @@ pub fn run(
                         prune_by_retention(&store, &config);
                     }
                 }
+                if let Some(cap) = active_capture.take() {
+                    if finalize_flight_capture(&store, &config, cap).is_some() {
+                        prune_by_retention(&store, &config);
+                    }
+                }
                 break;
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         }
 
+        if active_capture
+            .as_ref()
+            .is_some_and(|cap| Instant::now() >= cap.deadline)
+        {
+            if let Some(cap) = active_capture.take() {
+                if let Some(last) = finalize_flight_capture(&store, &config, cap) {
+                    last_flight_session = Some(last);
+                }
+                prune_by_retention(&store, &config);
+            }
+        }
+
         if last_flush.elapsed() >= flush_interval {
             if let Some((id, _)) = current_session {
                 last_flush_failed = !flush(&store, id, &mut buffer, &mut events_buffer);
+            } else if let Some(cap) = &mut active_capture {
+                last_flush_failed =
+                    !flush(&store, cap.id, &mut cap.samples_buf, &mut cap.events_buf);
             }
             last_flush = Instant::now();
         }
@@ -491,22 +657,166 @@ fn finish_session(
     Ok(())
 }
 
-/// Persists a snapshot of the Flight Recorder in-memory ring buffer into a
-/// completed session in SQLite. Cleans up the partial session row on error so
-/// failed writes never leave an orphaned open session behind.
-fn save_ring_buffer(
+/// Starts, extends, or merges a Flight Recorder save:
+/// - If a post-trigger capture is already open, flushes its pending tail,
+///   stamps a merge bookmark, and extends its deadline by `post_duration`.
+/// - Otherwise, if the previous Flight Recorder session ended within
+///   `flight_recorder_minutes` and still exists in SQLite, reopens it and
+///   appends only the new delta samples/events from the ring buffer.
+/// - Otherwise, persists the ring buffer into a new session.
+///
+/// When `post_duration` is zero, the session is finalized immediately;
+/// otherwise it remains open in `active_capture` until the post-trigger
+/// window expires so immediate aftermath context is included.
+#[allow(clippy::too_many_arguments)]
+fn trigger_flight_save(
     store: &Store,
     config: &AgentConfig,
     ring: &FlightRingBuffer,
+    active_capture: &mut Option<ActiveFlightCapture>,
+    last_flight_session: &mut Option<LastFlightSession>,
     label: Option<&str>,
     add_bookmark: bool,
-) -> anyhow::Result<(i64, usize)> {
-    let (samples, mut events) = ring.snapshot();
+    post_duration: Duration,
+) -> anyhow::Result<(SaveBufferOutcome, bool)> {
+    // 1) Already inside a post-trigger window: extend the open capture.
+    if let Some(cap) = active_capture.as_mut() {
+        if store.get_session(cap.id)?.is_some() {
+            let added = cap.samples_buf.len();
+            if let Some(lbl) = label.map(str::trim).filter(|s| !s.is_empty()) {
+                store.rename_session(cap.id, Some(lbl))?;
+            }
+            if add_bookmark {
+                let bm_ts = ring
+                    .latest_sample_ts()
+                    .unwrap_or(cap.last_sample_ts)
+                    .max(cap.last_sample_ts);
+                cap.last_event_ts = cap.last_event_ts.max(bm_ts);
+                cap.events_buf.push(NewEvent {
+                    ts: bm_ts,
+                    kind: "bookmark".to_string(),
+                    value: 0.0,
+                    detail: Some("Saved flight recorder buffer (merged)".to_string()),
+                });
+            }
+            flush(store, cap.id, &mut cap.samples_buf, &mut cap.events_buf);
+            cap.last_event_seq = ring.latest_event_seq();
+            let now = Instant::now();
+            cap.last_trigger_at = now;
+            cap.deadline = now + post_duration;
+            let id = cap.id;
+            let finalized_now = if post_duration.is_zero() {
+                if let Some(cap) = active_capture.take() {
+                    *last_flight_session = finalize_flight_capture(store, config, cap);
+                }
+                true
+            } else {
+                false
+            };
+            return Ok((
+                SaveBufferOutcome {
+                    session_id: id,
+                    samples: added,
+                    merged: true,
+                },
+                finalized_now,
+            ));
+        }
+        // User deleted the session mid-capture; fall through to a fresh one.
+        *active_capture = None;
+    }
+
+    let Some(newest_ts) = ring.latest_sample_ts() else {
+        anyhow::bail!("flight recorder buffer is empty (enable Flight Recorder in Settings)");
+    };
+
+    // 2) Previous Flight Recorder session ended within the configured window:
+    //    reopen it and append only samples/events captured since it closed.
+    let window_ms = i64::from(config.flight_recorder_minutes.max(1)) * 60_000;
+    if let Some(last) = last_flight_session.take() {
+        // Compare against `last_sample_ts` for monotonicity (an event/bookmark
+        // may have stamped `ended_at` slightly after the last sample) and
+        // against `ended_at` for the Flight Recorder time-window limit.
+        let within_window = newest_ts >= last.last_sample_ts
+            && newest_ts.saturating_sub(last.ended_at) <= window_ms;
+        if within_window && store.reopen_session(last.id)? {
+            let (new_samples, mut new_events, last_event_seq) =
+                ring.snapshot_after(last.last_sample_ts, last.last_event_seq);
+            let added = new_samples.len();
+            let last_sample_ts = new_samples
+                .last()
+                .map(|s| s.ts)
+                .unwrap_or(last.last_sample_ts);
+            if add_bookmark {
+                new_events.push(NewEvent {
+                    ts: last_sample_ts,
+                    kind: "bookmark".to_string(),
+                    value: 0.0,
+                    detail: Some("Saved flight recorder buffer (merged)".to_string()),
+                });
+            }
+            let max_ev_ts = new_events
+                .iter()
+                .map(|e| e.ts)
+                .max()
+                .unwrap_or(last.ended_at);
+            let write_res = (|| -> storage::Result<()> {
+                if let Some(lbl) = label.map(str::trim).filter(|s| !s.is_empty()) {
+                    store.rename_session(last.id, Some(lbl))?;
+                }
+                if !new_samples.is_empty() {
+                    store.insert_metrics_batch(last.id, &new_samples)?;
+                }
+                if !new_events.is_empty() {
+                    store.insert_events_batch(last.id, &new_events)?;
+                }
+                Ok(())
+            })();
+            if let Err(e) = write_res {
+                let _ = store.stop_session(last.id, last.ended_at);
+                *last_flight_session = Some(last);
+                return Err(e.into());
+            }
+
+            let now = Instant::now();
+            let cap = ActiveFlightCapture {
+                id: last.id,
+                started_at: last.started_at,
+                last_sample_ts,
+                last_event_ts: last.ended_at.max(max_ev_ts),
+                last_event_seq,
+                last_correlated_at: Some(last.last_correlated_at),
+                last_trigger_at: now,
+                deadline: now + post_duration,
+                samples_buf: Vec::new(),
+                events_buf: Vec::new(),
+            };
+            let finalized_now = if post_duration.is_zero() {
+                *last_flight_session = finalize_flight_capture(store, config, cap);
+                true
+            } else {
+                *active_capture = Some(cap);
+                false
+            };
+            return Ok((
+                SaveBufferOutcome {
+                    session_id: last.id,
+                    samples: added,
+                    merged: true,
+                },
+                finalized_now,
+            ));
+        }
+    }
+
+    // 3) Brand-new Flight Recorder session from the full ring buffer.
+    let (samples, mut events, last_event_seq) = ring.snapshot();
     if samples.is_empty() {
         anyhow::bail!("flight recorder buffer is empty (enable Flight Recorder in Settings)");
     }
     let started_at = samples.first().unwrap().ts;
-    let ended_at = samples.last().unwrap().ts.max(started_at);
+    let last_sample_ts = samples.last().unwrap().ts.max(started_at);
+    let count = samples.len();
     let default_label = format!("Flight recorder (last {}m)", config.flight_recorder_minutes);
     let final_label = label
         .map(str::trim)
@@ -515,15 +825,13 @@ fn save_ring_buffer(
 
     if add_bookmark {
         events.push(NewEvent {
-            ts: ended_at,
+            ts: last_sample_ts,
             kind: "bookmark".to_string(),
             value: 0.0,
             detail: Some("Saved flight recorder buffer".to_string()),
         });
     }
-    if config.eventlog_correlation {
-        events.extend(eventlog::correlate(started_at, ended_at));
-    }
+    let last_event_ts = events.iter().map(|e| e.ts).max().unwrap_or(started_at);
 
     let id = store.start_session(started_at, Some(final_label), Some(host_info()))?;
     let write_res = (|| -> storage::Result<()> {
@@ -531,14 +839,114 @@ fn save_ring_buffer(
         if !events.is_empty() {
             store.insert_events_batch(id, &events)?;
         }
-        store.stop_session(id, ended_at)?;
         Ok(())
     })();
     if let Err(e) = write_res {
         let _ = store.delete_session(id);
         return Err(e.into());
     }
-    Ok((id, samples.len()))
+
+    let now = Instant::now();
+    let cap = ActiveFlightCapture {
+        id,
+        started_at,
+        last_sample_ts,
+        last_event_ts,
+        last_event_seq,
+        last_correlated_at: None,
+        last_trigger_at: now,
+        deadline: now + post_duration,
+        samples_buf: Vec::new(),
+        events_buf: Vec::new(),
+    };
+    let finalized_now = if post_duration.is_zero() {
+        *last_flight_session = finalize_flight_capture(store, config, cap);
+        true
+    } else {
+        *active_capture = Some(cap);
+        false
+    };
+    Ok((
+        SaveBufferOutcome {
+            session_id: id,
+            samples: count,
+            merged: false,
+        },
+        finalized_now,
+    ))
+}
+
+/// Closes an active Flight Recorder post-trigger capture: flushes remaining
+/// post-trigger samples/events, correlates only the newly covered Event Log
+/// slice, and marks the session stopped in SQLite.
+fn finalize_flight_capture(
+    store: &Store,
+    config: &AgentConfig,
+    mut cap: ActiveFlightCapture,
+) -> Option<LastFlightSession> {
+    match store.get_session(cap.id) {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            log::info!(
+                "flight recorder session {} was deleted before post-trigger capture finished",
+                cap.id
+            );
+            return None;
+        }
+        Err(e) => {
+            log::error!("failed to check flight recorder session {}: {e}", cap.id);
+            return None;
+        }
+    }
+
+    let ended_at = cap
+        .last_sample_ts
+        .max(cap.last_event_ts)
+        .max(cap.started_at);
+    let mut correlated = 0;
+    if config.eventlog_correlation {
+        let corr_start = cap
+            .last_correlated_at
+            .map_or(cap.started_at, |prev| prev.saturating_add(1));
+        if ended_at >= corr_start {
+            let events = eventlog::correlate(corr_start, ended_at);
+            correlated = events.len();
+            cap.events_buf.extend(events);
+        }
+    }
+    if !flush(store, cap.id, &mut cap.samples_buf, &mut cap.events_buf)
+        && (!cap.samples_buf.is_empty() || !cap.events_buf.is_empty())
+    {
+        log::error!(
+            "dropping {} unflushed sample(s) and {} event(s) on flight recorder session {} finalize",
+            cap.samples_buf.len(),
+            cap.events_buf.len(),
+            cap.id
+        );
+        cap.samples_buf.clear();
+        cap.events_buf.clear();
+    }
+    match store.stop_session(cap.id, ended_at) {
+        Ok(()) => {
+            log::info!(
+                "flight recorder session {} finalized after {:.1}s ({correlated} Event Log entries correlated)",
+                cap.id,
+                (ended_at - cap.started_at) as f64 / 1000.0
+            );
+            Some(LastFlightSession {
+                id: cap.id,
+                started_at: cap.started_at,
+                ended_at,
+                last_sample_ts: cap.last_sample_ts,
+                last_event_seq: cap.last_event_seq,
+                last_correlated_at: ended_at,
+            })
+        }
+        Err(e) => {
+            log::error!("failed to finalize flight recorder session {}: {e}", cap.id);
+            None
+        }
+    }
 }
 
 /// Runs retention (Phase 5): deletes completed sessions older than
@@ -1297,6 +1705,7 @@ mod tests {
         let config = AgentConfig {
             flight_recorder_enabled: true,
             flight_recorder_minutes: 5,
+            flight_recorder_post_seconds: 0,
             flight_recorder_auto_save_stall_ms: Some(500),
             eventlog_correlation: false,
             ..AgentConfig::default()
@@ -1330,10 +1739,13 @@ mod tests {
             reply,
         })
         .unwrap();
-        let (saved_id, count) = rx_save.recv().unwrap().unwrap();
-        assert_eq!(count, 2);
+        let outcome = rx_save.recv().unwrap().unwrap();
+        assert_eq!(outcome.samples, 2);
+        assert!(!outcome.merged);
+        let saved_id = outcome.session_id;
 
-        // A severe stall >= 500 ms triggers an automatic save.
+        // A severe stall >= 500 ms within the Flight Recorder window merges
+        // into the same session instead of creating an overlapping duplicate.
         tx.send(CoreMsg::Event {
             ts: t0 + 1_500,
             kind: "stall".into(),
@@ -1342,17 +1754,290 @@ mod tests {
         })
         .unwrap();
 
+        // A severe stall well after the 5-minute window starts a second session
+        // (verified separately below; here we check the immediate merge).
         tx.send(CoreMsg::Shutdown).unwrap();
         core.join().unwrap();
 
         let sessions = reader.list_sessions().unwrap();
-        assert_eq!(sessions.len(), 2, "manual save + severe-stall auto-save");
-        let manual = reader.get_session(saved_id).unwrap().unwrap();
-        assert_eq!(manual.label.as_deref(), Some("Saved stutter"));
+        assert_eq!(
+            sessions.len(),
+            1,
+            "follow-up auto-save within window should merge into the manual save"
+        );
         let evs = reader.events_for_session(saved_id).unwrap();
         assert!(evs
             .iter()
             .any(|e| e.kind == "bookmark" && e.detail.as_deref() == Some("micro-stutter")));
+        assert!(evs.iter().any(|e| e.kind == "stall" && e.value == 750.0));
+
+        drop(reader);
+        remove_db(&db_path);
+    }
+
+    #[test]
+    fn flight_recorder_captures_post_trigger_tail_and_extends_on_successive_press() {
+        let db_path = temp_db("flight-recorder-post-tail");
+        let store = Store::open(&db_path).unwrap();
+        let config = AgentConfig {
+            flight_recorder_enabled: true,
+            flight_recorder_minutes: 5,
+            eventlog_correlation: false,
+            ..AgentConfig::default()
+        };
+
+        let (tx, rx) = channel();
+        let flag = Arc::new(AtomicBool::new(false));
+        let live = LiveSettings::new(&config);
+        let core = std::thread::spawn(move || {
+            run_with_post_override(
+                store,
+                rx,
+                config,
+                flag,
+                live,
+                Some(Duration::from_millis(120)),
+            )
+        });
+
+        // Pre-trigger samples (near `now_millis()` so retention doesn't prune them).
+        let t0 = now_millis() - 10_000;
+        tx.send(CoreMsg::Sample(sample(t0 + 1_000))).unwrap();
+        tx.send(CoreMsg::Sample(sample(t0 + 2_000))).unwrap();
+
+        // First trigger: persists initial snapshot and stays open for post-trigger tail.
+        let (reply, rx_save1) = channel();
+        tx.send(CoreMsg::SaveBuffer { label: None, reply }).unwrap();
+        let out1 = rx_save1.recv().unwrap().unwrap();
+        assert!(!out1.merged);
+        assert_eq!(out1.samples, 2);
+
+        // Status reports active flight capture without pretending to be a manual recording.
+        let (reply, rx_status) = channel();
+        tx.send(CoreMsg::Status { reply }).unwrap();
+        let st = rx_status.recv().unwrap();
+        assert!(!st.recording);
+        assert_eq!(st.flight_capture_session_id, Some(out1.session_id));
+
+        // Sample arrives during the post-trigger window and is visible via `tail`.
+        tx.send(CoreMsg::Sample(sample(t0 + 3_000))).unwrap();
+        let (reply, rx_tail) = channel();
+        tx.send(CoreMsg::Tail {
+            since_ts: t0 + 2_000,
+            reply,
+        })
+        .unwrap();
+        let pending = rx_tail.recv().unwrap();
+        assert_eq!(pending.session_id, Some(out1.session_id));
+        assert_eq!(
+            pending.samples.iter().map(|s| s.ts).collect::<Vec<_>>(),
+            vec![t0 + 3_000]
+        );
+
+        // Press again while still in the post-trigger window: extends the same session!
+        std::thread::sleep(Duration::from_millis(50));
+        let (reply, rx_save2) = channel();
+        tx.send(CoreMsg::SaveBuffer { label: None, reply }).unwrap();
+        let out2 = rx_save2.recv().unwrap().unwrap();
+        assert!(out2.merged);
+        assert_eq!(out2.session_id, out1.session_id);
+
+        // More aftermath arrives in the extended window (past the original 120ms deadline).
+        std::thread::sleep(Duration::from_millis(80));
+        tx.send(CoreMsg::Sample(sample(t0 + 4_000))).unwrap();
+        tx.send(CoreMsg::Event {
+            ts: t0 + 4_000,
+            kind: "stall".into(),
+            value: 80.0,
+            detail: None,
+        })
+        .unwrap();
+
+        // Wait for the extended post-trigger window to expire naturally.
+        std::thread::sleep(Duration::from_millis(160));
+        let (reply, rx_status2) = channel();
+        tx.send(CoreMsg::Status { reply }).unwrap();
+        let st2 = rx_status2.recv().unwrap();
+        assert_eq!(st2.flight_capture_session_id, None);
+
+        tx.send(CoreMsg::Shutdown).unwrap();
+        core.join().unwrap();
+
+        let reader = Store::open(&db_path).unwrap();
+        let sessions = reader.list_sessions().unwrap();
+        assert_eq!(sessions.len(), 1);
+        let sess = &sessions[0];
+        assert_eq!(sess.id, out1.session_id);
+        assert_eq!(sess.started_at, t0 + 1_000);
+        assert_eq!(sess.ended_at, Some(t0 + 4_000));
+
+        let metrics = reader.metrics_for_session(sess.id).unwrap();
+        assert_eq!(
+            metrics.iter().map(|s| s.ts).collect::<Vec<_>>(),
+            vec![t0 + 1_000, t0 + 2_000, t0 + 3_000, t0 + 4_000]
+        );
+        let events = reader.events_for_session(sess.id).unwrap();
+        let bookmarks: Vec<_> = events.iter().filter(|e| e.kind == "bookmark").collect();
+        assert_eq!(bookmarks.len(), 2, "one bookmark per trigger: {events:?}");
+        assert_eq!(
+            events.iter().filter(|e| e.kind == "stall").count(),
+            1,
+            "aftermath stall captured once: {events:?}"
+        );
+
+        drop(reader);
+        remove_db(&db_path);
+    }
+
+    #[test]
+    fn flight_recorder_merges_within_window_and_splits_after_window() {
+        let db_path = temp_db("flight-recorder-merge-window");
+        let store = Store::open(&db_path).unwrap();
+        let config = AgentConfig {
+            flight_recorder_enabled: true,
+            flight_recorder_minutes: 1, // 60_000 ms merge window
+            flight_recorder_post_seconds: 0,
+            eventlog_correlation: false,
+            ..AgentConfig::default()
+        };
+
+        let (tx, rx) = channel();
+        let flag = Arc::new(AtomicBool::new(false));
+        let core = std::thread::spawn(move || run_core(store, rx, config, flag));
+
+        let t0 = now_millis() - 200_000;
+
+        // 1) First save at ts = t0 + 20_000 (covers +10_000..=+20_000).
+        tx.send(CoreMsg::Sample(sample(t0 + 10_000))).unwrap();
+        tx.send(CoreMsg::Sample(sample(t0 + 20_000))).unwrap();
+        tx.send(CoreMsg::Event {
+            ts: t0 + 15_000,
+            kind: "stall".into(),
+            value: 60.0,
+            detail: None,
+        })
+        .unwrap();
+        let (reply, rx1) = channel();
+        tx.send(CoreMsg::SaveBuffer { label: None, reply }).unwrap();
+        let out1 = rx1.recv().unwrap().unwrap();
+        assert!(!out1.merged);
+        assert_eq!(out1.samples, 2);
+
+        // 2) Second save 40 s later (ts = t0 + 60_000, within 60 s window): must merge
+        //    into session 1 with zero duplicate samples or events.
+        tx.send(CoreMsg::Sample(sample(t0 + 40_000))).unwrap();
+        tx.send(CoreMsg::Sample(sample(t0 + 60_000))).unwrap();
+        tx.send(CoreMsg::Event {
+            ts: t0 + 50_000,
+            kind: "stall".into(),
+            value: 70.0,
+            detail: None,
+        })
+        .unwrap();
+        let (reply, rx2) = channel();
+        tx.send(CoreMsg::SaveBuffer { label: None, reply }).unwrap();
+        let out2 = rx2.recv().unwrap().unwrap();
+        assert!(out2.merged);
+        assert_eq!(out2.session_id, out1.session_id);
+        assert_eq!(out2.samples, 2, "only the 2 new delta samples");
+
+        // 3) Third save 70 s after session 1 ended (ts = t0 + 130_000 > +60_000 + 60_000):
+        //    exceeds the 1-minute Flight Recorder limit, so starts a brand-new session.
+        tx.send(CoreMsg::Sample(sample(t0 + 100_000))).unwrap();
+        tx.send(CoreMsg::Sample(sample(t0 + 130_000))).unwrap();
+        let (reply, rx3) = channel();
+        tx.send(CoreMsg::SaveBuffer { label: None, reply }).unwrap();
+        let out3 = rx3.recv().unwrap().unwrap();
+        assert!(!out3.merged);
+        assert_ne!(out3.session_id, out1.session_id);
+
+        tx.send(CoreMsg::Shutdown).unwrap();
+        core.join().unwrap();
+
+        let reader = Store::open(&db_path).unwrap();
+        let sessions = reader.list_sessions().unwrap();
+        assert_eq!(sessions.len(), 2);
+
+        let merged_metrics = reader.metrics_for_session(out1.session_id).unwrap();
+        assert_eq!(
+            merged_metrics.iter().map(|s| s.ts).collect::<Vec<_>>(),
+            vec![t0 + 10_000, t0 + 20_000, t0 + 40_000, t0 + 60_000]
+        );
+        let merged_events = reader.events_for_session(out1.session_id).unwrap();
+        let stall_ts: Vec<i64> = merged_events
+            .iter()
+            .filter(|e| e.kind == "stall")
+            .map(|e| e.ts)
+            .collect();
+        assert_eq!(stall_ts, vec![t0 + 15_000, t0 + 50_000]);
+        assert_eq!(
+            merged_events
+                .iter()
+                .filter(|e| e.kind == "bookmark")
+                .count(),
+            2
+        );
+
+        let separate_metrics = reader.metrics_for_session(out3.session_id).unwrap();
+        assert_eq!(
+            separate_metrics.iter().map(|s| s.ts).collect::<Vec<_>>(),
+            vec![t0 + 100_000, t0 + 130_000]
+        );
+
+        drop(reader);
+        remove_db(&db_path);
+    }
+
+    #[test]
+    fn flight_recorder_creates_new_session_if_previous_was_deleted_and_finalizes_on_shutdown() {
+        let db_path = temp_db("flight-recorder-deleted-and-shutdown");
+        let store = Store::open(&db_path).unwrap();
+        let config = AgentConfig {
+            flight_recorder_enabled: true,
+            flight_recorder_minutes: 5,
+            flight_recorder_post_seconds: 60, // would not expire during test
+            eventlog_correlation: false,
+            ..AgentConfig::default()
+        };
+
+        let (tx, rx) = channel();
+        let flag = Arc::new(AtomicBool::new(false));
+        let core = std::thread::spawn(move || run_core(store, rx, config, flag));
+
+        let t0 = now_millis() - 10_000;
+        tx.send(CoreMsg::Sample(sample(t0 + 1_000))).unwrap();
+        let (reply, rx1) = channel();
+        tx.send(CoreMsg::SaveBuffer { label: None, reply }).unwrap();
+        let out1 = rx1.recv().unwrap().unwrap();
+
+        // Delete session while post-trigger capture is still open.
+        let reader = Store::open(&db_path).unwrap();
+        reader.delete_session(out1.session_id).unwrap();
+
+        // Next save sees it was deleted and cleanly starts a fresh session.
+        tx.send(CoreMsg::Sample(sample(t0 + 2_000))).unwrap();
+        let (reply, rx2) = channel();
+        tx.send(CoreMsg::SaveBuffer { label: None, reply }).unwrap();
+        let out2 = rx2.recv().unwrap().unwrap();
+        assert!(!out2.merged);
+        assert_ne!(out2.session_id, out1.session_id);
+
+        // One aftermath sample before shutdown closes the open capture cleanly.
+        tx.send(CoreMsg::Sample(sample(t0 + 3_000))).unwrap();
+        tx.send(CoreMsg::Shutdown).unwrap();
+        core.join().unwrap();
+
+        let sess = reader.get_session(out2.session_id).unwrap().unwrap();
+        assert_eq!(sess.ended_at, Some(t0 + 3_000));
+        assert_eq!(
+            reader
+                .metrics_for_session(out2.session_id)
+                .unwrap()
+                .iter()
+                .map(|s| s.ts)
+                .collect::<Vec<_>>(),
+            vec![t0 + 1_000, t0 + 2_000, t0 + 3_000]
+        );
 
         drop(reader);
         remove_db(&db_path);

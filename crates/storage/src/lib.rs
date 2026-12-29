@@ -537,6 +537,26 @@ impl Store {
         Ok(())
     }
 
+    /// Re-opens a previously completed session (clears `ended_at` and drops
+    /// its cached summary) so Flight Recorder can merge a follow-up trigger
+    /// into the same session. Returns `false` if the session no longer exists
+    /// (e.g. deleted by the user or pruned by retention).
+    pub fn reopen_session(&self, session_id: i64) -> Result<bool> {
+        let tx = self.conn.unchecked_transaction()?;
+        let updated = tx.execute(
+            "UPDATE sessions SET ended_at = NULL WHERE id = ?1",
+            params![session_id],
+        )?;
+        if updated > 0 && self.has_summaries_table {
+            tx.execute(
+                "DELETE FROM session_summaries WHERE session_id = ?1",
+                params![session_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(updated > 0)
+    }
+
     /// Closes any session left open (e.g. after an unclean shutdown), so the
     /// UI never shows a session that looks like it's still running when the
     /// agent isn't.
@@ -2232,5 +2252,38 @@ mod tests {
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", db_path.display()));
         }
+    }
+
+    #[test]
+    fn reopen_session_clears_ended_at_and_cached_summary_or_returns_false_if_deleted() {
+        let store = Store::open(":memory:").unwrap();
+        let id = store.start_session(1000, Some("flight"), None).unwrap();
+        let mut s1 = minimal_sample(1000);
+        s1.cpu_pct = 20.0;
+        store.insert_metrics_batch(id, &[s1]).unwrap();
+        store.stop_session(id, 2000).unwrap();
+        assert_eq!(store.get_session(id).unwrap().unwrap().ended_at, Some(2000));
+
+        assert!(store.reopen_session(id).unwrap());
+        assert_eq!(store.get_session(id).unwrap().unwrap().ended_at, None);
+        let cached: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM session_summaries WHERE session_id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(cached, 0);
+
+        let mut s2 = minimal_sample(3000);
+        s2.cpu_pct = 80.0;
+        store.insert_metrics_batch(id, &[s2]).unwrap();
+        store.stop_session(id, 3000).unwrap();
+        assert_eq!(store.session_summary(id).unwrap().sample_count, 2);
+        assert_eq!(store.session_summary(id).unwrap().peak_cpu_pct, Some(80.0));
+
+        store.delete_session(id).unwrap();
+        assert!(!store.reopen_session(id).unwrap());
     }
 }

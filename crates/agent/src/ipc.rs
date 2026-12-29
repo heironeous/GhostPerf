@@ -127,7 +127,7 @@ fn dispatch(line: &str, core_tx: &Sender<CoreMsg>, telemetry: &Telemetry) -> Str
             }
             match rx.recv() {
                 Ok(s) => format!(
-                    "OK recording={} session_id={} started_at={} buffered={} flight_recorder={}",
+                    "OK recording={} session_id={} started_at={} buffered={} flight_recorder={} flight_capture_session_id={}",
                     s.recording,
                     s.session_id
                         .map(|v| v.to_string())
@@ -136,7 +136,10 @@ fn dispatch(line: &str, core_tx: &Sender<CoreMsg>, telemetry: &Telemetry) -> Str
                         .map(|v| v.to_string())
                         .unwrap_or_else(|| "-".into()),
                     s.samples_buffered,
-                    s.flight_recorder
+                    s.flight_recorder,
+                    s.flight_capture_session_id
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "-".into()),
                 ),
                 Err(_) => "ERR no reply from agent core".to_string(),
             }
@@ -249,7 +252,10 @@ fn dispatch(line: &str, core_tx: &Sender<CoreMsg>, telemetry: &Telemetry) -> Str
                 return "ERR agent core unavailable".to_string();
             }
             match rx.recv() {
-                Ok(Ok((id, count))) => format!("OK session_id={id} samples={count}"),
+                Ok(Ok(out)) => format!(
+                    "OK session_id={} samples={} merged={}",
+                    out.session_id, out.samples, out.merged
+                ),
                 Ok(Err(e)) => format!("ERR {e}"),
                 Err(_) => "ERR no reply from agent core".to_string(),
             }

@@ -85,6 +85,13 @@ impl AgentLink {
             .is_some_and(|s| s.recording && s.session_id == Some(session_id))
     }
 
+    /// Whether the agent is currently capturing post-trigger Flight Recorder
+    /// context into `session_id`.
+    pub fn is_flight_capturing(&self, session_id: i64) -> bool {
+        self.status()
+            .is_some_and(|s| !s.recording && s.flight_capture_session_id == Some(session_id))
+    }
+
     /// Which recording session to fetch `tail` for, and the newest sample
     /// timestamp the caller already has (so only newer samples are sent).
     /// `None` stops fetching it. The active view calls this every frame.
@@ -147,10 +154,10 @@ fn poll_loop(shared: Weak<Mutex<Shared>>, ctx: egui::Context) {
         let status = port.and_then(AgentStatus::query);
         following = matches!(
             (watch, status),
-            (Some((id, _)), Some(s)) if s.recording && s.session_id == Some(id)
+            (Some((id, _)), Some(s)) if s.active_session_id() == Some(id)
         );
         let tail = match (port, watch, status) {
-            (Some(port), Some((id, since)), Some(s)) if s.session_id == Some(id) => {
+            (Some(port), Some((id, since)), Some(s)) if s.active_session_id() == Some(id) => {
                 let requested = Instant::now();
                 fetch_tail(port, since).map(|t| (requested, t))
             }

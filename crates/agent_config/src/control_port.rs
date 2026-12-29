@@ -84,7 +84,7 @@ pub fn send_command(port: u16, command: &str) -> anyhow::Result<String> {
 }
 
 /// The agent's reply to `status`, e.g.
-/// `OK recording=true session_id=3 started_at=1794916800000 buffered=2 flight_recorder=false`.
+/// `OK recording=true session_id=3 started_at=1794916800000 buffered=2 flight_recorder=false flight_capture_session_id=-`.
 /// Parsed here so the tray (its icon/menu) and the UI (its Start/Stop controls
 /// and the live session view, Phase 7) read it the same way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,9 +96,22 @@ pub struct AgentStatus {
     /// Whether Flight Recorder mode is enabled on the agent (defaults to
     /// `false` for older agents that don't emit this field).
     pub flight_recorder: bool,
+    /// Session id currently receiving post-trigger Flight Recorder tail
+    /// samples (`None` when idle or during a manual recording).
+    pub flight_capture_session_id: Option<i64>,
 }
 
 impl AgentStatus {
+    /// The session currently receiving live samples from the agent — either a
+    /// manual recording or a Flight Recorder post-trigger capture.
+    pub fn active_session_id(&self) -> Option<i64> {
+        if self.recording {
+            self.session_id
+        } else {
+            self.flight_capture_session_id
+        }
+    }
+
     /// `None` for anything but an `OK` reply with a `recording=` field. The
     /// other fields read as `None`/`false` when they're `-` or missing.
     pub fn parse(reply: &str) -> Option<Self> {
@@ -106,8 +119,13 @@ impl AgentStatus {
         if fields.next() != Some("OK") {
             return None;
         }
-        let (mut recording, mut session_id, mut started_at, mut flight_recorder) =
-            (None, None, None, false);
+        let (
+            mut recording,
+            mut session_id,
+            mut started_at,
+            mut flight_recorder,
+            mut flight_capture_session_id,
+        ) = (None, None, None, false, None);
         for field in fields {
             if let Some((key, value)) = field.split_once('=') {
                 match key {
@@ -115,6 +133,7 @@ impl AgentStatus {
                     "session_id" => session_id = value.parse().ok(),
                     "started_at" => started_at = value.parse().ok(),
                     "flight_recorder" => flight_recorder = value.parse().unwrap_or(false),
+                    "flight_capture_session_id" => flight_capture_session_id = value.parse().ok(),
                     _ => {}
                 }
             }
@@ -124,6 +143,7 @@ impl AgentStatus {
             session_id,
             started_at,
             flight_recorder,
+            flight_capture_session_id,
         })
     }
 
@@ -166,26 +186,52 @@ mod tests {
 
     #[test]
     fn status_reply_parses_into_its_fields() {
+        let rec = AgentStatus::parse("OK recording=true session_id=3 started_at=1000 buffered=2")
+            .unwrap();
         assert_eq!(
-            AgentStatus::parse("OK recording=true session_id=3 started_at=1000 buffered=2"),
-            Some(AgentStatus {
+            rec,
+            AgentStatus {
                 recording: true,
                 session_id: Some(3),
                 started_at: Some(1000),
                 flight_recorder: false,
-            })
+                flight_capture_session_id: None,
+            }
         );
+        assert_eq!(rec.active_session_id(), Some(3));
+
+        let idle_fr = AgentStatus::parse(
+            "OK recording=false session_id=- started_at=- buffered=0 flight_recorder=true",
+        )
+        .unwrap();
         assert_eq!(
-            AgentStatus::parse(
-                "OK recording=false session_id=- started_at=- buffered=0 flight_recorder=true"
-            ),
-            Some(AgentStatus {
+            idle_fr,
+            AgentStatus {
                 recording: false,
                 session_id: None,
                 started_at: None,
                 flight_recorder: true,
-            })
+                flight_capture_session_id: None,
+            }
         );
+        assert_eq!(idle_fr.active_session_id(), None);
+
+        let capturing_fr = AgentStatus::parse(
+            "OK recording=false session_id=- started_at=- buffered=3 flight_recorder=true flight_capture_session_id=42",
+        )
+        .unwrap();
+        assert_eq!(
+            capturing_fr,
+            AgentStatus {
+                recording: false,
+                session_id: None,
+                started_at: None,
+                flight_recorder: true,
+                flight_capture_session_id: Some(42),
+            }
+        );
+        assert_eq!(capturing_fr.active_session_id(), Some(42));
+
         assert_eq!(AgentStatus::parse("ERR agent core unavailable"), None);
         assert_eq!(AgentStatus::parse("OK something_else"), None);
         assert_eq!(AgentStatus::parse(""), None);
